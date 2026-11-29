@@ -4,12 +4,14 @@
 """
 
 import asyncio
+import inspect
 import json
+import math
 import sqlite3
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 
@@ -17,6 +19,9 @@ from ...storage.conversation_store import ConversationStore
 from ...storage.evidence_sidecar import EvidenceSidecar
 from ...storage.sqlite_write import path_write_lock
 from ..managers.backup_manager import BackupManager
+from ..utils.json_utils import safe_json_dict
+from ..utils.number_utils import safe_float
+from ..validators.index_maintenance import sync_inactive_graph_edges_for_engine
 
 if TYPE_CHECKING:
     from ...storage.db_migration import DBMigration
@@ -194,6 +199,37 @@ class DecayScheduler:
                         f"[衰减调度] 自动清理失败: {cleanup_err}", exc_info=True
                     )
 
+            # 每日自动归档已过宽限期的低重要度时效记忆（ephemeral_state / plan_todo），
+            # 重要度 >= 0.6 的记忆永久受保护，绝不自动归档或删除。
+            engine_cfg = getattr(self.memory_engine, "config", None) or {}
+            if engine_cfg.get("temporal_ttl_auto_archive_enabled", True):
+                try:
+                    ttl_archived = await self._archive_expired_temporal_memories()
+                    if ttl_archived:
+                        logger.info(
+                            f"[衰减调度] 过期时效记忆自动归档完成，归档 {ttl_archived} 条"
+                        )
+                except Exception as ttl_err:
+                    logger.warning(
+                        f"[衰减调度] 过期时效记忆自动归档失败: {ttl_err}",
+                        exc_info=True,
+                    )
+
+            # 每日同步已归档/已取代文档的图谱活跃边为 inactive
+            try:
+                graph_sync = await self._sync_inactive_graph_edges()
+                if graph_sync.get("deactivated_edges"):
+                    logger.info(
+                        "[衰减调度] 非活跃记忆图谱边同步停用完成: "
+                        f"memories={graph_sync.get('inactive_memories', 0)}, "
+                        f"deactivated_edges={graph_sync.get('deactivated_edges', 0)}"
+                    )
+            except Exception as sync_err:
+                logger.warning(
+                    f"[衰减调度] 非活跃记忆图谱边同步失败: {sync_err}",
+                    exc_info=True,
+                )
+
             # 每日清理超期归档文档及其图谱/原子关联行
             purge_archived = getattr(
                 self.memory_engine, "purge_expired_archived_memories", None
@@ -271,6 +307,140 @@ class DecayScheduler:
             logger.error(f"[衰减调度] 执行衰减失败: {e}", exc_info=True)
             return False
 
+    _TEMPORAL_ARCHIVE_KINDS = frozenset({"ephemeral_state", "plan_todo"})
+    _TEMPORAL_ARCHIVE_DEFAULT_GRACE_DAYS = 14
+    _HARD_PROTECTED_IMPORTANCE = 0.6
+
+    async def _archive_expired_temporal_memories(
+        self,
+        *,
+        now: float | None = None,
+        grace_days: int | None = None,
+    ) -> int:
+        """自动归档超过 ``expires_at + grace_days`` 宽限期的低重要度时效记忆。
+
+        保护红线：
+        - 仅作用于 ``status == 'active'`` 且 ``temporal_kind in ('ephemeral_state', 'plan_todo')``。
+        - 重要度 ``>= 0.6``（以及配置项 ``protected_importance_threshold``）永久免疫，绝不归档或删除。
+        - 仅调用 ``archive_memories`` 转为 ``archived``，绝不物理删除。
+        """
+        engine = self.memory_engine
+        db_conn = getattr(engine, "db_connection", None)
+        if db_conn is None:
+            return 0
+
+        engine_cfg = getattr(engine, "config", None) or {}
+        if grace_days is None:
+            try:
+                effective_grace_days = max(
+                    0,
+                    int(
+                        engine_cfg.get(
+                            "expired_memory_archive_grace_days",
+                            self._TEMPORAL_ARCHIVE_DEFAULT_GRACE_DAYS,
+                        )
+                    ),
+                )
+            except (TypeError, ValueError):
+                effective_grace_days = self._TEMPORAL_ARCHIVE_DEFAULT_GRACE_DAYS
+        else:
+            effective_grace_days = max(0, int(grace_days))
+
+        configured_protected = safe_float(
+            engine_cfg.get("protected_importance_threshold"),
+            self._HARD_PROTECTED_IMPORTANCE,
+        )
+        # 无论配置值多大，importance >= 0.6 的重要记忆永不自动归档
+        max_archivable_importance = min(
+            self._HARD_PROTECTED_IMPORTANCE,
+            max(0.0, configured_protected),
+        )
+
+        current_ts = time.time() if now is None else float(now)
+        grace_seconds = effective_grace_days * 86400.0
+        expired_ids: list[int] = []
+        last_id = 0
+        batch_size = 500
+
+        while True:
+            cursor = await db_conn.execute(
+                """
+                SELECT id, metadata FROM documents
+                WHERE id > ?
+                  AND json_valid(metadata)
+                  AND COALESCE(json_extract(metadata, '$.status'), 'active') = 'active'
+                  AND json_extract(metadata, '$.temporal_kind') IN ('ephemeral_state', 'plan_todo')
+                  AND json_extract(metadata, '$.expires_at') IS NOT NULL
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (last_id, batch_size),
+            )
+            rows = await cursor.fetchall()
+            if not rows:
+                break
+            last_id = int(rows[-1][0])
+
+            for row in rows:
+                doc_id = int(row[0])
+                metadata = safe_json_dict(row[1])
+                if str(metadata.get("status") or "active") != "active":
+                    continue
+                temporal_kind = str(metadata.get("temporal_kind") or "").strip().lower()
+                if temporal_kind not in self._TEMPORAL_ARCHIVE_KINDS:
+                    continue
+                raw_expires = metadata.get("expires_at")
+                if raw_expires is None or isinstance(raw_expires, bool):
+                    continue
+                try:
+                    expires_at = float(raw_expires)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(expires_at) or expires_at <= 0.0:
+                    continue
+                if expires_at + grace_seconds > current_ts:
+                    continue
+
+                raw_importance = safe_float(metadata.get("importance"), 0.5)
+                if raw_importance > 1.0:
+                    raw_importance = raw_importance / 10.0
+                doc_importance = max(0.0, min(1.0, raw_importance))
+                if doc_importance >= max_archivable_importance:
+                    continue
+
+                expired_ids.append(doc_id)
+
+        if not expired_ids:
+            return 0
+
+        archive_fn = getattr(engine, "archive_memories", None)
+        if not callable(archive_fn):
+            logger.warning(
+                "[衰减调度] MemoryEngine 不支持 archive_memories，跳过过期时效记忆归档"
+            )
+            return 0
+
+        try:
+            sig_params = inspect.signature(archive_fn).parameters
+            accepts_audit = "audit" in sig_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_audit = False
+
+        if accepts_audit:
+            archived = await archive_fn(
+                expired_ids,
+                audit={"archive_reason": "temporal_ttl_expired"},
+            )
+        else:
+            archived = await archive_fn(expired_ids)
+        return int(archived or 0)
+
+    async def _sync_inactive_graph_edges(self) -> dict[str, int]:
+        """同步所有已归档/已取代文档的活跃图谱边为 inactive。"""
+        return await sync_inactive_graph_edges_for_engine(self.memory_engine)
+
     @staticmethod
     def _checkpoint_sqlite_file_sync(db_file: Path) -> bool:
         """对单个 SQLite 库执行安全的 WAL 截断与增量回收（不影响现有数据）。"""
@@ -292,23 +462,95 @@ class DecayScheduler:
         done_set = set(already_checkpointed or ())
         report: dict[str, dict] = {}
 
-        # 1. evidence_sidecar.sqlite3 清理过期失效记录并执行 WAL 截断
+        # 1. evidence_sidecar.sqlite3 清理滞留派生队列、过期失效记录并执行 WAL 截断
         sidecar_path = self.data_dir / "evidence_sidecar.sqlite3"
+        engine_cfg = getattr(self.memory_engine, "config", None) or {}
+        nested_sidecar_cfg = (
+            engine_cfg.get("evidence_sidecar")
+            if isinstance(engine_cfg.get("evidence_sidecar"), dict)
+            else {}
+        )
+        raw_stale_days = nested_sidecar_cfg.get(
+            "stale_queue_days", engine_cfg.get("evidence_stale_queue_days", 7)
+        )
+        raw_max_pending = nested_sidecar_cfg.get(
+            "max_pending_per_scope",
+            engine_cfg.get("evidence_max_pending_per_scope", 500),
+        )
+        try:
+            stale_days = float(raw_stale_days)
+        except (TypeError, ValueError):
+            stale_days = 7.0
+        try:
+            max_pending = int(raw_max_pending)
+        except (TypeError, ValueError):
+            max_pending = 500
+
         try:
             if self.evidence_sidecar is not None:
+                stale_queue_stats: dict[str, Any] | None = None
+                prune_stale_fn = getattr(
+                    self.evidence_sidecar, "prune_stale_queue", None
+                )
+                if callable(prune_stale_fn):
+                    try:
+                        stale_sig = inspect.signature(prune_stale_fn).parameters
+                        has_varkw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in stale_sig.values()
+                        )
+                        stale_kwargs: dict[str, Any] = {}
+                        if has_varkw or "stale_days" in stale_sig:
+                            stale_kwargs["stale_days"] = stale_days
+                        if has_varkw or "max_pending_per_scope" in stale_sig:
+                            stale_kwargs["max_pending_per_scope"] = max_pending
+                        stale_res = prune_stale_fn(**stale_kwargs)
+                        if inspect.isawaitable(stale_res):
+                            stale_res = await stale_res
+                        if isinstance(stale_res, dict):
+                            stale_queue_stats = stale_res
+                            if stale_res.get("total_pruned"):
+                                logger.info(
+                                    "[衰减调度] evidence_sidecar 滞留队列清理完成: "
+                                    f"{stale_res}"
+                                )
+                    except Exception as stale_exc:
+                        logger.warning(
+                            f"[衰减调度] evidence_sidecar.prune_stale_queue 失败: {stale_exc}"
+                        )
+
                 prune_stats = await self.evidence_sidecar.prune_old(
                     retention_days=self.evidence_retention_days
                 )
-                report["evidence_sidecar.sqlite3"] = {
+                sidecar_report: dict[str, Any] = {
                     "success": True,
                     "pruned": prune_stats,
                 }
+                if stale_queue_stats is not None:
+                    sidecar_report["stale_queue_pruned"] = stale_queue_stats
+                report["evidence_sidecar.sqlite3"] = sidecar_report
                 done_set.add("evidence_sidecar.sqlite3")
             elif sidecar_path.is_file():
+                prune_file_kwargs: dict[str, Any] = {}
+                try:
+                    file_sig = inspect.signature(
+                        EvidenceSidecar.prune_file_sync
+                    ).parameters
+                    file_has_varkw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in file_sig.values()
+                    )
+                    if file_has_varkw or "stale_queue_days" in file_sig:
+                        prune_file_kwargs["stale_queue_days"] = stale_days
+                    if file_has_varkw or "max_pending_per_scope" in file_sig:
+                        prune_file_kwargs["max_pending_per_scope"] = max_pending
+                except (TypeError, ValueError):
+                    pass
                 prune_stats = await asyncio.to_thread(
                     EvidenceSidecar.prune_file_sync,
                     sidecar_path,
                     self.evidence_retention_days,
+                    **prune_file_kwargs,
                 )
                 report["evidence_sidecar.sqlite3"] = {
                     "success": True,

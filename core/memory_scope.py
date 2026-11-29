@@ -13,6 +13,9 @@ from .. import series_panels
 from ..series_panels import is_series_group_excluded
 
 GLOBAL_MEMORY_SCOPE = "livingmemory:global"
+CROSS_GROUP_MEMORY_PREFIX = (
+    "[来自其他授权群的记忆（非本群发言），注意勿将别群成员混为本群当前对话者]\n"
+)
 
 
 @dataclass(frozen=True)
@@ -441,6 +444,7 @@ def is_suspicious_session_id(session_id: str | None) -> bool:
 
 
 __all__ = [
+    "CROSS_GROUP_MEMORY_PREFIX",
     "EventMemoryAccess",
     "GLOBAL_MEMORY_SCOPE",
     "MemoryAccessPolicy",
@@ -455,9 +459,12 @@ __all__ = [
     "normalize_interaction_types",
     "parse_identity_aliases",
     "parse_value_list",
+    "resolve_cross_group_peer_sources",
     "resolve_event_identity",
     "resolve_memory_access_policy",
+    "resolve_shared_group_sources",
     "resolve_verified_group_sessions",
+    "resolve_verified_shared_group_sources_for_scope",
     "resolve_memory_scope",
     "resolve_memory_write_scope",
     "resolve_sender_alias",
@@ -591,6 +598,217 @@ def _resolve_private_shared_group_sources(
     return []
 
 
+def resolve_shared_group_sources(config: Any, context: Any = None) -> list[str]:
+    """Resolve allowlisted group UMOs for cross-group recall.
+
+    Uses ``filtering_settings.shared_group_sources`` first; when empty, falls
+    back to ``private_shared_group_sources`` (local or series shared config).
+    """
+    local_sources = parse_value_list(
+        _config_get(config, "filtering_settings.shared_group_sources", "")
+    )
+    if local_sources:
+        return local_sources
+    if context is not None:
+        shared = get_effective_series_shared_config(context)
+        shared_sources = parse_value_list(shared.get("shared_group_sources"))
+        if shared_sources:
+            return shared_sources
+    return _resolve_private_shared_group_sources(config, context=context)
+
+
+def _parse_persona_aliases(config: Any) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    raw = _config_get(config, "filtering_settings.persona_aliases", "")
+    lines = raw if isinstance(raw, list) else str(raw or "").splitlines()
+    for line in lines:
+        source, separator, target = str(line).partition("=")
+        source, target = source.strip(), target.strip()
+        if separator and source and target and source != target:
+            aliases[source] = target
+    return aliases
+
+
+def _canonical_persona_value(config: Any, persona_id: str | None) -> str:
+    raw = str(persona_id or "").strip()
+    if not raw or raw in {"[%None]", "None"}:
+        return ""
+    aliases = _parse_persona_aliases(config)
+    if raw in aliases:
+        return aliases[raw]
+    try:
+        from .utils import resolve_persona_alias
+
+        resolved = resolve_persona_alias(raw)
+        if isinstance(resolved, str) and resolved.strip():
+            return resolved.strip()
+    except Exception:
+        pass
+    return raw
+
+
+def _resolve_configured_shared_instance(config: Any, context: Any = None) -> str:
+    configured_instance = str(
+        _config_get(config, "filtering_settings.private_shared_group_instance_id", "")
+        or ""
+    ).strip()
+    if not configured_instance and context is not None:
+        shared_persona = str(
+            get_effective_series_shared_config(context).get("persona_id") or ""
+        ).strip()
+        if shared_persona:
+            configured_instance = shared_persona
+    return configured_instance
+
+
+def _persona_matches_shared_instance(
+    config: Any,
+    persona_id: str | None,
+    configured_instance: str,
+    *,
+    extra_persona_ids: Any = (),
+    require_configured_instance: bool = False,
+) -> bool:
+    candidates: set[str] = set()
+    for raw_val in (persona_id, *(extra_persona_ids or ())):
+        raw = str(raw_val or "").strip()
+        if not raw or raw in {"[%None]", "None"}:
+            continue
+        candidates.add(raw)
+        canonical = _canonical_persona_value(config, raw)
+        if canonical:
+            candidates.add(canonical)
+    if not candidates:
+        return False
+    if configured_instance:
+        targets = {configured_instance}
+        canonical_target = _canonical_persona_value(config, configured_instance)
+        if canonical_target:
+            targets.add(canonical_target)
+        return bool(candidates & targets)
+    return not require_configured_instance
+
+
+def _is_group_excluded_for_sharing(
+    config: Any,
+    umo: str,
+    *,
+    isolated_sessions: set[str],
+    disabled_ids: set[str],
+    context: Any = None,
+) -> bool:
+    if not umo or classify_umo(umo) != "group":
+        return True
+    if umo in isolated_sessions:
+        return True
+    group_id = umo.rsplit(":", 1)[-1].strip()
+    if disabled_ids and (
+        umo.casefold() in disabled_ids
+        or (group_id and group_id.casefold() in disabled_ids)
+    ):
+        return True
+    if context is not None and is_series_group_excluded(
+        context, umo=umo, group_id=group_id
+    ):
+        return True
+    return False
+
+
+def resolve_cross_group_peer_sources(
+    config: Any,
+    *,
+    current_umo: str,
+    platform: str | None = None,
+    persona_id: str | None = None,
+    verified_group_sessions: Any = (),
+    context: Any = None,
+    extra_persona_ids: Any = (),
+) -> tuple[str, ...]:
+    """Return verified allowlisted peer group UMOs eligible for read-only sharing.
+
+    Cross-group sharing activates ONLY when:
+    - ``filtering_settings.enable_cross_group_recall`` is enabled (default True);
+    - ``memory_scope_mode`` is not ``session`` or ``user``;
+    - ``current_umo`` is itself a non-excluded group in both configured
+      ``shared_group_sources`` (falling back to ``private_shared_group_sources``)
+      and ``verified_group_sessions``;
+    - all peer sources share the same platform and pass same-persona/instance
+      matching (honoring ``persona_aliases`` and
+      ``private_shared_group_instance_id``).
+    """
+    clean_umo = str(current_umo or "").strip()
+    if not clean_umo or classify_umo(clean_umo) != "group":
+        return ()
+    if not bool(
+        _config_get(config, "filtering_settings.enable_cross_group_recall", True)
+    ):
+        return ()
+    mode = str(
+        _config_get(config, "filtering_settings.memory_scope_mode", "legacy")
+    ).casefold()
+    if mode in {"session", "user"}:
+        return ()
+
+    isolated_sessions = set(
+        parse_value_list(
+            _config_get(config, "filtering_settings.isolated_sessions", "")
+        )
+    )
+    disabled_ids = {
+        value.casefold()
+        for value in parse_value_list(
+            _config_get(config, "access_control.disabled_ids", "")
+        )
+    }
+    if _is_group_excluded_for_sharing(
+        config,
+        clean_umo,
+        isolated_sessions=isolated_sessions,
+        disabled_ids=disabled_ids,
+        context=context,
+    ):
+        return ()
+
+    current_platform = str(platform or _umo_platform(clean_umo)).strip().casefold()
+    if not current_platform or _umo_platform(clean_umo) != current_platform:
+        return ()
+
+    configured_sources = set(resolve_shared_group_sources(config, context=context))
+    verified_sources = {
+        str(source).strip()
+        for source in (verified_group_sessions or ())
+        if str(source).strip()
+    }
+    if clean_umo not in configured_sources or clean_umo not in verified_sources:
+        return ()
+
+    configured_instance = _resolve_configured_shared_instance(config, context=context)
+    if not _persona_matches_shared_instance(
+        config,
+        persona_id,
+        configured_instance,
+        extra_persona_ids=extra_persona_ids,
+        require_configured_instance=False,
+    ):
+        return ()
+
+    peers = sorted(
+        source
+        for source in configured_sources & verified_sources
+        if source != clean_umo
+        and classify_umo(source) == "group"
+        and _umo_platform(source) == current_platform
+        and not _is_group_excluded_for_sharing(
+            config,
+            source,
+            isolated_sessions=isolated_sessions,
+            disabled_ids=disabled_ids,
+            context=context,
+        )
+    )
+    return tuple(peers)
+
+
 def resolve_memory_access_policy(
     config: Any,
     event: Any,
@@ -599,11 +817,15 @@ def resolve_memory_access_policy(
     verified_group_sessions: Any = (),
     context: Any = None,
 ) -> MemoryAccessPolicy:
-    """Resolve one-way group-to-private reads and event-owned write scope.
+    """Resolve group/private read boundaries and event-owned write scope.
 
-    Group sources are admitted only when explicitly configured, present in the
-    conversation store, tagged as GroupMessage, and on the current platform.
-    The current user need not have participated in a shared group session.
+    - Group chats stay strictly single-group isolated unless the current group
+      itself is in the verified allowlisted ``shared_group_sources`` (falling
+      back to ``private_shared_group_sources``), on the same platform, and
+      matching the active persona/instance. Private memories are never readable
+      from any group.
+    - Private chats remain strictly one-way read-only from verified
+      ``private_shared_group_sources`` and write only to their own session.
     """
     session_id = _event_value(event, "unified_msg_origin", "unified_msg_origin")
     kind = classify_umo(session_id)
@@ -628,21 +850,12 @@ def resolve_memory_access_policy(
         mode = str(
             _config_get(config, "filtering_settings.memory_scope_mode", "legacy")
         ).casefold()
-        use_session = bool(
-            _config_get(config, "filtering_settings.use_session_filtering", True)
+        own_scope = (
+            MemoryReadScope((session_id,), ("group_chat", "unknown"))
+            if session_id
+            else MemoryReadScope((), ("group_chat", "unknown"))
         )
-        # Respect session isolation (isolated_sessions, mode="session", and
-        # legacy default use_session_filtering=True) in a single read scope.
-        if (
-            session_id in isolated_sessions
-            or mode == "session"
-            or (mode not in {"global", "user"} and use_session)
-        ):
-            own_scope = (
-                MemoryReadScope((session_id,), ("group_chat", "unknown"))
-                if session_id
-                else MemoryReadScope((), ("group_chat", "unknown"))
-            )
+        if session_id in isolated_sessions or mode == "session":
             return MemoryAccessPolicy(
                 kind, write_scope, interaction_type, visibility, (own_scope,)
             )
@@ -656,24 +869,30 @@ def resolve_memory_access_policy(
                 (MemoryReadScope((user_scope,), ("group_chat", "unknown")),),
             )
 
-        # Cross-group group recall is explicitly enabled (mode="global" or
-        # legacy with use_session_filtering=False). Require explicit group_chat
-        # provenance on the current platform (which already covers the current
-        # group's group_chat records, avoiding a redundant subset search),
-        # exclude configured isolated_sessions, and keep older untyped records
-        # available in their own group session only.
         current_platform = _event_platform_identity(event)
         excluded = tuple(sorted(isolated_sessions))
-        scopes = [
-            MemoryReadScope(
-                None,
-                ("group_chat",),
-                source_platform=current_platform or None,
-                excluded_session_ids=excluded,
+        peer_sources = resolve_cross_group_peer_sources(
+            config,
+            current_umo=session_id,
+            platform=current_platform,
+            persona_id=persona_id,
+            verified_group_sessions=verified_group_sessions,
+            context=context,
+        )
+        scopes = [own_scope]
+        if peer_sources:
+            scopes.extend(
+                MemoryReadScope(
+                    None,
+                    ("group_chat",),
+                    require_persona=True,
+                    source_platform=current_platform or None,
+                    source_session_id=peer,
+                    read_only=True,
+                    excluded_session_ids=excluded,
+                )
+                for peer in peer_sources
             )
-        ]
-        if session_id:
-            scopes.append(MemoryReadScope((session_id,), ("unknown",)))
         return MemoryAccessPolicy(
             kind, write_scope, interaction_type, visibility, tuple(scopes)
         )
@@ -704,17 +923,13 @@ def resolve_memory_access_policy(
         for source in (verified_group_sessions or ())
         if str(source).strip()
     }
-    configured_instance = str(
-        _config_get(config, "filtering_settings.private_shared_group_instance_id", "")
-        or ""
-    ).strip()
-    if not configured_instance and context is not None:
-        shared_persona = str(
-            get_effective_series_shared_config(context).get("persona_id") or ""
-        ).strip()
-        if shared_persona:
-            configured_instance = shared_persona
-    if not persona_id or not configured_instance or persona_id != configured_instance:
+    configured_instance = _resolve_configured_shared_instance(config, context=context)
+    if not _persona_matches_shared_instance(
+        config,
+        persona_id,
+        configured_instance,
+        require_configured_instance=True,
+    ):
         return MemoryAccessPolicy(
             kind, write_scope, interaction_type, visibility, (own_scope,)
         )
@@ -761,17 +976,33 @@ async def resolve_verified_group_sessions(
     context: Any = None,
 ) -> tuple[str, ...]:
     """Return configured group UMOs backed by this platform's captured sessions."""
-    if not _config_get(
-        config, "filtering_settings.enable_group_to_private_recall", False
-    ):
+    event_umo = _event_value(event, "unified_msg_origin", "unified_msg_origin")
+    kind = classify_umo(event_umo)
+    if kind == "private":
+        if not _config_get(
+            config, "filtering_settings.enable_group_to_private_recall", False
+        ):
+            return ()
+        configured = _resolve_private_shared_group_sources(config, context=context)
+    elif kind == "group":
+        if not bool(
+            _config_get(config, "filtering_settings.enable_cross_group_recall", True)
+        ):
+            return ()
+        configured = resolve_shared_group_sources(config, context=context)
+        if event_umo not in configured:
+            return ()
+    else:
         return ()
-    if not callable(getattr(conversation_manager, "get_session_info", None)):
+
+    if not configured or not callable(
+        getattr(conversation_manager, "get_session_info", None)
+    ):
         return ()
     platform_id = _event_platform_identity(event)
     platform_name = _event_value(event, "get_platform_name", "platform").casefold()
     if not platform_id or not platform_name:
         return ()
-    configured = _resolve_private_shared_group_sources(config, context=context)
     verified = []
     for source in configured:
         parts = source.split(":")
@@ -787,6 +1018,88 @@ async def resolve_verified_group_sessions(
             and str(session.platform or "").casefold() == platform_name
         ):
             verified.append(source)
+    return tuple(sorted(set(verified)))
+
+
+async def resolve_verified_shared_group_sources_for_scope(
+    config: Any,
+    scope: dict[str, Any],
+    conversation_manager: Any,
+    *,
+    context: Any = None,
+) -> tuple[str, ...]:
+    """Verify configured cross-group sources for a managed narrative scope."""
+    if not isinstance(scope, dict):
+        return ()
+    current_umo = str(scope.get("umo") or "").strip()
+    if not current_umo or classify_umo(current_umo) != "group":
+        return ()
+    if not bool(
+        _config_get(config, "filtering_settings.enable_cross_group_recall", True)
+    ):
+        return ()
+    configured = resolve_shared_group_sources(config, context=context)
+    if current_umo not in configured:
+        return ()
+    get_session_info = getattr(conversation_manager, "get_session_info", None)
+    if not callable(get_session_info):
+        return ()
+
+    platform_id = (
+        str(scope.get("platform") or _umo_platform(current_umo)).strip().casefold()
+    )
+    if not platform_id or _umo_platform(current_umo) != platform_id:
+        return ()
+
+    from .narrative_api import scope_key
+
+    base_scope = {
+        key: str(scope.get(key) or "").strip()
+        for key in ("platform", "umo", "persona_id", "instance_id")
+    }
+    if not all(base_scope.values()):
+        return ()
+
+    async def _lookup_session(umo: str):
+        session = await get_session_info(umo)
+        if session is not None:
+            return session
+        try:
+            managed_id = scope_key({**base_scope, "umo": umo})
+        except Exception:
+            return None
+        return await get_session_info(managed_id)
+
+    current_session = await _lookup_session(current_umo)
+    if current_session is None:
+        return ()
+    current_session_platform = (
+        str(getattr(current_session, "platform", "") or "").strip().casefold()
+    )
+
+    verified = [current_umo]
+    for source in configured:
+        if source == current_umo:
+            continue
+        parts = source.split(":")
+        if (
+            classify_umo(source) != "group"
+            or len(parts) < 3
+            or parts[0].casefold() != platform_id
+        ):
+            continue
+        session = await _lookup_session(source)
+        if session is None:
+            continue
+        peer_platform = str(getattr(session, "platform", "") or "").strip().casefold()
+        if (
+            current_session_platform
+            and peer_platform
+            and peer_platform != current_session_platform
+            and peer_platform != platform_id
+        ):
+            continue
+        verified.append(source)
     return tuple(sorted(set(verified)))
 
 

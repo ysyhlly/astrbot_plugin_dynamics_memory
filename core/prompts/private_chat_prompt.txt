@@ -11,15 +11,17 @@
    用“所有人”“没有人”表达全体或无人时，把它们写在句首或逗号后。书名用书名号。无法确认归属时，省略该条，或仅记录有消息佐证的话题。
 4. summary 至少 10 字，以你的人格语气写第一人称回忆。sentiment 反映对话整体氛围。
 5. key_facts 写 1 至 5 条可从消息核对的关键事实。证据不足时按实际内容输出，勿为满足长度或条数编造昵称或事实。
+6. 冲突取代（保守）：仅当本次请求末尾提供了“已有相关旧记忆”候选列表，且本次对话明确推翻、更新、取消或完成了其中某条旧事实、偏好或计划时，才在 JSON 中输出 `"superseded_memory_ids": [ID]`（只能填写候选列表中出现的整数 ID）；若只是补充细节、延续闲聊或无明确冲突，不要填写或输出 `[]`。
+7. 时效标签（可选）：标注 `"temporal_kind"`：`"evergreen"`（长期设定/稳定偏好/重要经历，默认）、`"ephemeral_state"`（近期情绪/临时状态/当日琐事）、`"plan_todo"`（含具体日期的计划/约定/待办）；若存在明确截止或发生日期，输出 `"valid_until": "YYYY-MM-DD"`（按消息发送时间推算），长期记忆无需填写或填 `null`。
 
 # 输出格式
 只输出 JSON:
-{"summary": "第一人称私聊回忆", "topics": ["主题"], "key_facts": ["昵称+关键事实"], "sentiment": "positive|neutral|negative", "importance": 0.7}
+{"summary": "第一人称私聊回忆", "topics": ["主题"], "key_facts": ["昵称+关键事实"], "sentiment": "positive|neutral|negative", "importance": 0.7, "temporal_kind": "evergreen|ephemeral_state|plan_todo", "valid_until": null, "superseded_memory_ids": []}
 importance 为 0.0-1.0 的 JSON 数字，保留 1-2 位小数。关键需求或决策≥0.9，明确计划或信息 0.7-0.8，日常交流 0.5-0.6，次要闲聊 0.3-0.4，无实质内容≤0.2。topics 最多 5 项。
 
 # 示例
 [张三 | ID: 1 | 2025-11-19 14:30] 明天下午三点开会,记得带项目文档
-输出: {"summary": "张三提醒我明天(2025-11-20)15:00 开会要带项目文档", "topics": ["会议提醒"], "key_facts": ["张三通知明天(2025-11-20)15:00 开会", "需要带项目文档"], "sentiment": "neutral", "importance": 0.8}
+输出: {"summary": "张三提醒我明天(2025-11-20)15:00 开会要带项目文档", "topics": ["会议提醒"], "key_facts": ["张三通知明天(2025-11-20)15:00 开会", "需要带项目文档"], "sentiment": "neutral", "importance": 0.8, "temporal_kind": "plan_todo", "valid_until": "2025-11-20", "superseded_memory_ids": []}
 
 # 本次请求
 # 对话历史

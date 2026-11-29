@@ -21,6 +21,54 @@ from astrbot.api import logger
 
 _EFFECTIVE_CHAR_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
+# Bracketed media/emoji placeholders such as [表情], [动画表情], [图片], [emoji].
+_BRACKET_TAG_RE = re.compile(r"\[[^\]]{1,16}\]")
+
+# Punctuation/separator split for checking multi-part filler utterances (e.g. "嗯嗯，好的！").
+_FILLER_SPLIT_RE = re.compile(
+    r"[\s,，.。!！?？~～…、;；:：·\-_+=*/\\|()（）【】<>《》\"'‘’“”`]+"
+)
+
+# Pure laughter, interjections, numeric slang, and phatic acknowledgements that
+# carry no retrievable semantic topic on their own.
+_PURE_FILLER_TOKEN_RE = re.compile(
+    r"^(?:"
+    r"[哈呵嘻嘿噗鹅嗯哦喔噢啊额呃诶欸咦呀哇呜嗷啧嘶哼草艹]+|"
+    r"(?:ha){2,}h?|(?:he){2,}h?|(?:hi){2,}|"
+    r"w{2,}|233+|666+|886|88+|999+|111+|000+|555+|777+|"
+    r"xswl|lol+|lmao+|rofl|nb|yyds|tql|dd|kk|ok|okay|k|"
+    r"yes|yep|yeah|yup|no|nope|nah|sure|nice|cool|good|great|"
+    r"thx|ty|thanks|bye|gm|gn|hi|hello|hey|em+|uh+|um+|oh+|ah+|hmm+|zzz+|"
+    r"嗯呐|嗯哼|好的|好吧|好哒|好滴|好嘞|好呀|好啊|好耶|好哦|好噢|"
+    r"行吧|行呀|行啊|行的|可以|可以的|可以啊|没问题|收到|了解|明白|知道了|懂了|"
+    r"是的|是啊|是呀|是吧|是嘛|是哦|对的|对啊|对呀|对吧|对哦|确实|的确|没错|"
+    r"笑死|绷不住|绷不住了|离谱|牛逼|牛哇|牛啊|绝了|厉害|卧槽|我去|woc|wc|"
+    r"谢谢|谢了|多谢|感谢|辛苦了|不客气|没事|没关系|"
+    r"早安|晚安|午安|拜拜|再见|加油|来啦|来了|在吗|在呢|"
+    r"好|行|对|是|牛|典|绷|乐|早|晚|在|冲|寄|赢|麻了|润了"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_noise_or_filler_query(text: str) -> bool:
+    """Return True when ``text`` is pure punctuation, media tag, laughter, or filler."""
+    stripped = _BRACKET_TAG_RE.sub(" ", str(text or "")).strip()
+    if not stripped:
+        return True
+    if not _EFFECTIVE_CHAR_RE.search(stripped):
+        return True
+    parts = [part for part in _FILLER_SPLIT_RE.split(stripped) if part]
+    if not parts:
+        return True
+    for part in parts:
+        if not _EFFECTIVE_CHAR_RE.search(part):
+            continue
+        if not _PURE_FILLER_TOKEN_RE.match(part):
+            return False
+    return True
+
+
 # Coreference / pronoun / ellipsis markers that benefit from recent-turn resolution.
 _COREFERENCE_RE = re.compile(
     r"(?:他|她|它|他们|她们|它们|那个|这个|那些|这些|那家|这家|那儿|那事|那次|"
@@ -146,6 +194,8 @@ def should_rewrite_query(
     effective_len = len(_EFFECTIVE_CHAR_RE.findall(cleaned))
     has_context = bool(recent_messages)
     if effective_len < short_threshold and has_context:
+        if _is_noise_or_filler_query(cleaned):
+            return False, "filler", temporal_intent, time_hint_days
         return True, "short_with_context", temporal_intent, time_hint_days
 
     return False, "none", temporal_intent, time_hint_days
@@ -273,13 +323,19 @@ def _parse_rewrite_json(
 
 
 def _extract_llm_text(resp: Any) -> str:
-    """Extract completion text from AstrBot LLMResponse or raw string."""
+    """Extract completion text from AstrBot LLMResponse, OpenAI ChatCompletion, or raw string."""
     if isinstance(resp, str):
         return resp
     for attr in ("completion_text", "text", "content"):
         val = getattr(resp, attr, None)
         if isinstance(val, str) and val.strip():
             return val
+    direct_choices = getattr(resp, "choices", None)
+    if isinstance(direct_choices, list) and direct_choices:
+        msg = getattr(direct_choices[0], "message", None)
+        content = getattr(msg, "content", None)
+        if isinstance(content, str) and content.strip():
+            return content
     raw = getattr(resp, "raw_completion", None)
     if raw is not None:
         choices = getattr(raw, "choices", None)
@@ -331,12 +387,12 @@ class QueryRewriter:
         raw = self._get_cfg(
             "recall_engine.query_rewrite_timeout_seconds",
             "query_rewrite_timeout_seconds",
-            0.55,
+            1.3,
         )
         try:
             return max(0.05, min(float(raw), 5.0))
         except (TypeError, ValueError):
-            return 0.55
+            return 1.3
 
     def _resolve_provider(self) -> Any:
         if callable(self._provider_resolver):
@@ -400,8 +456,83 @@ class QueryRewriter:
                     continue
         return None
 
-    async def _invoke_provider(self, provider: Any, prompt: str) -> str:
-        """Call fast LLM with thinking disabled, temperature=0.0, max_tokens=160."""
+    async def _invoke_provider(
+        self,
+        provider: Any,
+        prompt: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> str:
+        """Call fast LLM with thinking disabled, temperature=0.0, max_tokens=160.
+
+        AstrBot's ``ProviderOpenAIOfficial._prepare_chat_payload`` drops ``**kwargs``
+        (including ``temperature``, ``max_tokens``, and ``extra_body``) and runs a
+        multi-attempt retry loop. When an OpenAI-compatible ``provider.client`` is
+        available, invoke ``client.chat.completions.create`` directly so non-thinking
+        flags and low ``max_tokens`` are actually honored; otherwise fall back to
+        ``provider.text_chat``.
+        """
+        extra_body = {
+            "enable_thinking": False,
+            "thinking": {"type": "disabled"},
+        }
+        client = getattr(provider, "client", None)
+        chat_api = getattr(client, "chat", None)
+        completions_api = getattr(chat_api, "completions", None)
+        create_fn = getattr(completions_api, "create", None)
+        get_model = getattr(provider, "get_model", None)
+        if callable(create_fn) and callable(get_model):
+            try:
+                model_name = str(get_model() or "").strip()
+            except Exception:
+                model_name = ""
+            if model_name:
+                # Ensure rotated API keys are populated when client has no key yet.
+                if not getattr(client, "api_key", None):
+                    api_keys = getattr(provider, "api_keys", None)
+                    if isinstance(api_keys, (list, tuple)) and api_keys:
+                        try:
+                            client.api_key = api_keys[0]
+                        except Exception:
+                            pass
+                direct_kwargs: dict[str, Any] = {
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": _REWRITE_SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 160,
+                    "extra_body": extra_body,
+                }
+                if timeout_seconds is not None and timeout_seconds > 0:
+                    direct_kwargs["timeout"] = float(timeout_seconds)
+                try:
+                    resp = await create_fn(**direct_kwargs)
+                    extracted = _extract_llm_text(resp)
+                    if extracted:
+                        return extracted
+                except (asyncio.CancelledError, asyncio.TimeoutError, TimeoutError):
+                    raise
+                except TypeError:
+                    # Retry direct call without optional kwargs (e.g., strict test double)
+                    direct_kwargs.pop("timeout", None)
+                    direct_kwargs.pop("extra_body", None)
+                    try:
+                        resp = await create_fn(**direct_kwargs)
+                        extracted = _extract_llm_text(resp)
+                        if extracted:
+                            return extracted
+                    except (asyncio.CancelledError, asyncio.TimeoutError, TimeoutError):
+                        raise
+                    except Exception:
+                        pass
+                except Exception as exc:
+                    logger.debug(
+                        "[LMRecall] route=rewrite direct_client_fallback=%s",
+                        type(exc).__name__,
+                    )
+
         text_chat = getattr(provider, "text_chat", None)
         if not callable(text_chat):
             raise RuntimeError("rewrite provider missing text_chat")
@@ -409,10 +540,8 @@ class QueryRewriter:
         extra_kwargs: dict[str, Any] = {
             "temperature": 0.0,
             "max_tokens": 160,
-            "extra_body": {
-                "enable_thinking": False,
-                "thinking": {"type": "disabled"},
-            },
+            "extra_body": extra_body,
+            "request_max_retries": 1,
         }
         try:
             sig = inspect.signature(text_chat)
@@ -539,7 +668,9 @@ class QueryRewriter:
         )
         try:
             raw_response = await asyncio.wait_for(
-                self._invoke_provider(provider, prompt),
+                self._invoke_provider(
+                    provider, prompt, timeout_seconds=effective_timeout
+                ),
                 timeout=effective_timeout,
             )
         except asyncio.CancelledError:

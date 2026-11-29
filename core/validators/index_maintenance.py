@@ -55,7 +55,14 @@ class IndexValidator:
     DEFAULT_MAX_FAILURE_RATIO = 0.02
     VECTOR_SCHEMA_VERSION = "document-vector-v2"
     ACTIVE_DOCUMENT_SQL = (
-        "COALESCE(json_extract(metadata, '$.status'), 'active') = 'active'"
+        "COALESCE(json_extract(metadata, '$.status'), 'active') = 'active' "
+        "AND json_extract(metadata, '$.superseded_by') IS NULL"
+    )
+    INACTIVE_DOCUMENT_SQL = (
+        "json_valid(metadata) AND ("
+        "COALESCE(json_extract(metadata, '$.status'), 'active') != 'active' "
+        "OR json_extract(metadata, '$.superseded_by') IS NOT NULL"
+        ")"
     )
 
     def get_provider_fingerprint(self) -> str:
@@ -1050,6 +1057,12 @@ class IndexValidator:
                 )
                 if not partial:
                     await self.record_provider_fingerprint()
+                try:
+                    await self.sync_inactive_graph_edges(memory_engine)
+                except Exception as sync_err:
+                    logger.warning(
+                        f"索引重建后同步停用非活跃记忆图谱边失败（忽略）: {sync_err}"
+                    )
                 message = (
                     "索引重建完成"
                     if not partial
@@ -1098,3 +1111,111 @@ class IndexValidator:
                 ),
                 "error": str(e),
             }
+
+    async def sync_inactive_graph_edges(self, memory_engine: Any) -> dict[str, int]:
+        """将已归档或已被取代文档关联的活跃图谱边同步标记为 inactive。"""
+        return await sync_inactive_graph_edges_for_engine(
+            memory_engine, db_path=self.db_path
+        )
+
+
+async def sync_inactive_graph_edges_for_engine(
+    memory_engine: Any,
+    *,
+    db_path: str | None = None,
+) -> dict[str, int]:
+    """扫描已归档/已取代文档并将其仍为 active 的图谱边置为 inactive。
+
+    优先调用 ``graph_store.deactivate_edges_for_memories(memory_ids)``；
+    当 graph_store 为旧实现或仅暴露 SQLite 连接/路径时回退到安全的批量 SQL 更新。
+    """
+    from datetime import datetime, timezone
+
+    if memory_engine is None and not db_path:
+        return {"inactive_memories": 0, "deactivated_edges": 0}
+
+    inactive_ids: list[int] = []
+    db_conn = getattr(memory_engine, "db_connection", None) if memory_engine else None
+    effective_db_path = db_path or getattr(memory_engine, "db_path", None)
+
+    query_sql = (
+        f"SELECT id FROM documents WHERE {IndexValidator.INACTIVE_DOCUMENT_SQL} "
+        "ORDER BY id ASC"
+    )
+    if db_conn is not None:
+        cursor = await db_conn.execute(query_sql)
+        inactive_ids = [int(row[0]) for row in await cursor.fetchall()]
+    elif effective_db_path:
+        db = await open_connection(effective_db_path)
+        try:
+            cursor = await db.execute(query_sql)
+            inactive_ids = [int(row[0]) for row in await cursor.fetchall()]
+        finally:
+            await db.close()
+    else:
+        return {"inactive_memories": 0, "deactivated_edges": 0}
+
+    if not inactive_ids:
+        return {"inactive_memories": 0, "deactivated_edges": 0}
+
+    graph_store = getattr(memory_engine, "graph_store", None) if memory_engine else None
+    if graph_store is None and memory_engine is not None:
+        graph_mgr = getattr(memory_engine, "graph_memory_manager", None)
+        graph_store = getattr(graph_mgr, "graph_store", None)
+
+    deactivate_fn = getattr(graph_store, "deactivate_edges_for_memories", None)
+    if callable(deactivate_fn):
+        deactivated = 0
+        chunk_size = 500
+        for start in range(0, len(inactive_ids), chunk_size):
+            batch = inactive_ids[start : start + chunk_size]
+            count = await deactivate_fn(batch)
+            if isinstance(count, int) and count > 0:
+                deactivated += count
+        return {
+            "inactive_memories": len(inactive_ids),
+            "deactivated_edges": deactivated,
+        }
+
+    # Fallback SQL path when graph_store does not implement deactivate_edges_for_memories
+    graph_db_path = getattr(graph_store, "db_path", None) or effective_db_path
+    now_iso = datetime.now(timezone.utc).isoformat()
+    deactivated = 0
+
+    async def _run_fallback_sql(conn: Any) -> int:
+        tbl_cur = await conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_edges'"
+        )
+        if await tbl_cur.fetchone() is None:
+            return 0
+        updated = 0
+        for start in range(0, len(inactive_ids), 500):
+            batch = inactive_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            cur = await conn.execute(
+                f"UPDATE graph_edges SET status = 'inactive', updated_at = ? "
+                f"WHERE status = 'active' AND source_memory_id IN ({placeholders})",
+                (now_iso, *batch),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                updated += int(cur.rowcount)
+        return updated
+
+    if graph_db_path:
+        from ...storage.sqlite_write import path_write_lock
+
+        async with path_write_lock(graph_db_path):
+            conn = await open_connection(graph_db_path)
+            try:
+                deactivated = await _run_fallback_sql(conn)
+                await conn.commit()
+            finally:
+                await conn.close()
+    elif db_conn is not None:
+        deactivated = await _run_fallback_sql(db_conn)
+        await db_conn.commit()
+
+    return {
+        "inactive_memories": len(inactive_ids),
+        "deactivated_edges": deactivated,
+    }

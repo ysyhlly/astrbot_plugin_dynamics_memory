@@ -367,6 +367,7 @@ async def test_batch_embedding_cache_single_api_call():
 
 @pytest.mark.asyncio
 async def test_atom_vector_index_incremental_lifecycle_and_hybrid_aggregation(tmp_path):
+    pytest.importorskip("faiss")
     db_path = str(tmp_path / "livingmemory.db")
     atom_index_path = str(tmp_path / "livingmemory_atoms.index")
 
@@ -1159,6 +1160,7 @@ def test_conf_schema_and_validator_feature_flags():
 @pytest.mark.asyncio
 async def test_atom_expire_sync_and_atom_policy_filters_expired_matched_atoms(tmp_path):
     """Expired atoms are removed from FAISS on expire_stale_atoms and stripped from matched_atoms."""
+    pytest.importorskip("faiss")
     import aiosqlite
 
     db_path = str(tmp_path / "expire_test.db")
@@ -1453,6 +1455,7 @@ async def test_batch_embedding_reused_across_submit_scope_search_and_all_3_route
     tmp_path,
 ):
     """Pre-warmed batch QueryEmbeddingCache must survive _submit_scope_search into Doc/Atom/Graph."""
+    pytest.importorskip("faiss")
     from astrbot_plugin_dynamics_memory.core.recall_runtime import (
         BoundedRecallTaskPool,
     )
@@ -1891,3 +1894,878 @@ async def test_calibrated_defaults_excerpt_max_chars_350_and_threshold_060():
     )
     await hybrid_custom.search("安安喝奶茶吗", k=5)
     assert all(len(d) <= 200 for d in reranker_custom.calls[0][1])
+
+
+# =============================================================================
+# Recall v2.1 Hotfix Regression Tests
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_rerank_cooldown_single_timeout_vs_consecutive_vs_hard_error():
+    """Single TimeoutError -> 0s cooldown; >=3 consecutive -> 5s; 401/429 -> 300s."""
+    cands = [
+        HybridResult(
+            1, 0.9, 0.5, 0.9, 0.8, "夏目安安喜欢无糖抹茶拿铁", {"status": "active"}
+        ),
+        HybridResult(
+            2, 0.7, 0.4, 0.7, 0.6, "老王推荐秋叶原拉面店", {"status": "active"}
+        ),
+    ]
+
+    # (A) Single TimeoutError -> 0s cooldown, next call STILL invokes rerank & resets counter
+    class FlakyTimeoutReranker:
+        def __init__(self):
+            self.calls = 0
+
+        async def rerank(self, query: str, documents: list[str]):
+            self.calls += 1
+            if self.calls == 1:
+                await asyncio.sleep(0.3)
+            return [
+                SimpleNamespace(index=i, relevance_score=0.92 if i == 0 else 0.75)
+                for i in range(len(documents))
+            ]
+
+    flaky = FlakyTimeoutReranker()
+    hybrid = HybridRetriever(
+        FakeBM25([]),
+        FakeVector([]),
+        RRFFusion(),
+        config={"rerank_enabled": True, "rerank_timeout_seconds": 0.08},
+        rerank_provider_resolver=lambda: flaky,
+    )
+    _, meta1 = await hybrid.score_rerank_candidates(
+        "抹茶", cands, 2, timeout_seconds=0.05
+    )
+    assert meta1["reranked"] is False
+    assert meta1["cooldown_seconds"] == 0.0
+    assert hybrid._rerank_retry_at == 0.0
+    assert hybrid._rerank_consecutive_failures == 1
+
+    # Immediate next call MUST still call rerank provider (no 30s lockout!)
+    ranked2, meta2 = await hybrid.score_rerank_candidates(
+        "抹茶", cands, 2, timeout_seconds=1.0
+    )
+    assert flaky.calls == 2
+    assert meta2["reranked"] is True
+    assert len(ranked2) == 2
+    assert hybrid._rerank_consecutive_failures == 0
+    assert hybrid._rerank_retry_at == 0.0
+
+    # (B) 3 consecutive TimeoutErrors -> 1st=0s, 2nd=0s, 3rd=5s short cooldown
+    class AlwaysTimeoutReranker:
+        def __init__(self):
+            self.calls = 0
+
+        async def rerank(self, query: str, documents: list[str]):
+            self.calls += 1
+            raise TimeoutError("sidecar busy")
+
+    always_to = AlwaysTimeoutReranker()
+    hybrid_to = HybridRetriever(
+        FakeBM25([]),
+        FakeVector([]),
+        RRFFusion(),
+        config={"rerank_enabled": True},
+        rerank_provider_resolver=lambda: always_to,
+    )
+    _, m1 = await hybrid_to.score_rerank_candidates("q1", cands, 2)
+    _, m2 = await hybrid_to.score_rerank_candidates("q2", cands, 2)
+    assert m1["cooldown_seconds"] == 0.0
+    assert m2["cooldown_seconds"] == 0.0
+    assert hybrid_to._rerank_retry_at == 0.0
+
+    before_3 = time.monotonic()
+    _, m3 = await hybrid_to.score_rerank_candidates("q3", cands, 2)
+    assert m3["cooldown_seconds"] == 5.0
+    assert before_3 + 4.0 <= hybrid_to._rerank_retry_at <= before_3 + 6.0
+
+    # 4th call during 5s cooldown skips provider cleanly
+    _, m4 = await hybrid_to.score_rerank_candidates("q4", cands, 2)
+    assert always_to.calls == 3
+    assert m4.get("cooldown_active") is True
+
+    # (C) Hard 401/429 error -> immediate 300s cooldown
+    for err_msg in ("HTTP 401 Unauthorized", "HTTP 429 Too Many Requests"):
+
+        class HardErrorReranker:
+            def __init__(self, msg):
+                self.msg = msg
+                self.calls = 0
+
+            async def rerank(self, query: str, documents: list[str]):
+                self.calls += 1
+                raise RuntimeError(self.msg)
+
+        hard_prov = HardErrorReranker(err_msg)
+        hybrid_hard = HybridRetriever(
+            FakeBM25([]),
+            FakeVector([]),
+            RRFFusion(),
+            config={"rerank_enabled": True},
+            rerank_provider_resolver=lambda p=hard_prov: p,
+        )
+        t0 = time.monotonic()
+        _, mh = await hybrid_hard.score_rerank_candidates("q", cands, 2)
+        assert mh["cooldown_seconds"] == 300.0
+        assert hybrid_hard._rerank_retry_at >= t0 + 295.0
+        assert hard_prov.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_multi_scope_recall_runs_single_unified_rerank(monkeypatch):
+    """Multi-scope MemoryRecall (private + 3 shared groups) runs EXACTLY ONE rerank call."""
+    from astrbot.api.platform import MessageType
+    from astrbot_plugin_dynamics_memory.core.managers.memory_engine_recall import (
+        MemoryEngineRecallMixin,
+    )
+    from astrbot_plugin_dynamics_memory.core.memory_scope import (
+        MemoryAccessPolicy,
+        MemoryReadScope,
+    )
+
+    docs_by_session = {
+        "qq:FriendMessage:u1": [
+            BM25Result(
+                1,
+                0.9,
+                "私聊记忆：安安最喜欢的饮料是无糖抹茶拿铁",
+                {
+                    "status": "active",
+                    "importance": 0.6,
+                    "session_id": "qq:FriendMessage:u1",
+                    "persona_id": "anan",
+                },
+            ),
+        ],
+        "qq:GroupMessage:g1": [
+            BM25Result(
+                2,
+                0.85,
+                "群1记忆：昨天大家讨论了秋叶原拉面店",
+                {
+                    "status": "active",
+                    "importance": 0.5,
+                    "session_id": "qq:GroupMessage:g1",
+                    "source_session_id": "qq:GroupMessage:g1",
+                    "persona_id": "anan",
+                },
+            ),
+        ],
+        "qq:GroupMessage:g2": [
+            BM25Result(
+                3,
+                0.80,
+                "群2记忆：安安说抹茶拿铁要加燕麦奶",
+                {
+                    "status": "active",
+                    "importance": 0.7,
+                    "session_id": "qq:GroupMessage:g2",
+                    "source_session_id": "qq:GroupMessage:g2",
+                    "persona_id": "anan",
+                },
+            ),
+        ],
+        "qq:GroupMessage:g3": [
+            # Duplicate doc_id=3 across scopes to test deduplication before unified rerank
+            BM25Result(
+                3,
+                0.70,
+                "群2记忆：安安说抹茶拿铁要加燕麦奶",
+                {
+                    "status": "active",
+                    "importance": 0.7,
+                    "session_id": "qq:GroupMessage:g3",
+                    "source_session_id": "qq:GroupMessage:g3",
+                    "persona_id": "anan",
+                },
+            ),
+            BM25Result(
+                4,
+                0.75,
+                "群3记忆：今天天气不错大家在打卡",
+                {
+                    "status": "active",
+                    "importance": 0.5,
+                    "session_id": "qq:GroupMessage:g3",
+                    "source_session_id": "qq:GroupMessage:g3",
+                    "persona_id": "anan",
+                },
+            ),
+        ],
+    }
+
+    class ScopedBM25:
+        async def search(self, query, k, session_id=None, persona_id=None, **kwargs):
+            src = kwargs.get("source_session_id") or session_id
+            return list(docs_by_session.get(src, []))[:k]
+
+    reranker = FakeRerankProvider(
+        lambda q, doc, idx: (
+            0.94 if "抹茶拿铁" in doc else (0.72 if "拉面" in doc else 0.15)
+        )
+    )
+    hybrid = HybridRetriever(
+        ScopedBM25(),
+        FakeVector([]),
+        RRFFusion(),
+        config={
+            "rerank_enabled": True,
+            "rerank_min_score": 0.60,
+            "rerank_high_confidence_score": 0.85,
+        },
+        rerank_provider_resolver=lambda: reranker,
+    )
+    dual = DualRouteRetriever(
+        hybrid,
+        FakeGraph([]),
+        memory_loader=lambda i: asyncio.sleep(0, result=None),
+        config={"rerank_post_fusion": True},
+    )
+
+    class MultiScopeEngine(MemoryEngineRecallMixin):
+        def __init__(self):
+            self.config = {
+                "recent_memory_count": 0,
+                "rerank_enabled": True,
+                "rerank_post_fusion": True,
+            }
+            self.dual_route_retriever = dual
+            self.hybrid_retriever = hybrid
+            self.atom_retriever = None
+            self.atom_enabled = False
+            self.atom_store = None
+            self.faiss_db = None
+            self._search_cache_enabled = False
+            self._search_cache_ttl = 0.0
+            self._search_cache_max_size = 0
+            self._search_cache_generation = 0
+            self._search_cache = {}
+
+    class StubConfig:
+        def get(self, key, default=None):
+            overrides = {
+                "recall_engine.top_k": 5,
+                "recall_engine.auto_remove_injected": False,
+                "recall_engine.query_rewrite_enabled": False,
+                "filtering_settings.use_persona_filtering": True,
+                "agent_tools.enable_agentic_recall_beta": False,
+            }
+            return overrides.get(key, default)
+
+    class StubMsgUtils:
+        async def resolve_original_input(self, event):
+            return OriginalInput(
+                "not_owned", None, None, (), "夏目安安具体最喜欢喝什么口味的抹茶拿铁"
+            )
+
+        async def build_dedup_key(self, *a, **kw):
+            return "k"
+
+        async def is_duplicate_message(self, *a, **kw):
+            return True
+
+        async def mark_message_processed(self, *a, **kw):
+            pass
+
+    class StubConv:
+        async def get_messages(self, **kw):
+            return []
+
+    policy = MemoryAccessPolicy(
+        message_kind="private",
+        write_scope="qq:FriendMessage:u1",
+        write_interaction_type="private",
+        write_visibility="private",
+        read_scopes=(
+            MemoryReadScope(
+                session_ids=("qq:FriendMessage:u1",),
+                interaction_types=None,
+                require_persona=True,
+                read_only=False,
+            ),
+            MemoryReadScope(
+                session_ids=None,
+                interaction_types=None,
+                source_session_id="qq:GroupMessage:g1",
+                require_persona=True,
+                read_only=True,
+            ),
+            MemoryReadScope(
+                session_ids=None,
+                interaction_types=None,
+                source_session_id="qq:GroupMessage:g2",
+                require_persona=True,
+                read_only=True,
+            ),
+            MemoryReadScope(
+                session_ids=None,
+                interaction_types=None,
+                source_session_id="qq:GroupMessage:g3",
+                require_persona=True,
+                read_only=True,
+            ),
+        ),
+    )
+
+    import astrbot_plugin_dynamics_memory.core.event_handler_modules.memory_recall as mr_mod
+
+    monkeypatch.setattr(mr_mod, "is_event_excluded_by_series", lambda *a, **kw: False)
+    monkeypatch.setattr(mr_mod, "is_event_memory_allowed", lambda *a, **kw: True)
+    monkeypatch.setattr(mr_mod, "is_event_privacy_muted", lambda *a, **kw: False)
+    monkeypatch.setattr(mr_mod, "is_member_privacy_muted", lambda *a, **kw: False)
+
+    async def _fake_persona(*a, **kw):
+        return "anan"
+
+    monkeypatch.setattr(mr_mod, "get_persona_id", _fake_persona)
+    monkeypatch.setattr(mr_mod, "resolve_memory_access_policy", lambda *a, **kw: policy)
+
+    async def _guard_ok(event, req, source_records, **kw):
+        req._lm_private_summary_validate_v1 = lambda: asyncio.sleep(0, result=True)
+        return True
+
+    recall = MemoryRecall(
+        context=None,
+        config_manager=StubConfig(),
+        memory_engine=MultiScopeEngine(),
+        conversation_manager=StubConv(),
+        message_utils=StubMsgUtils(),
+        injection_adapter=InjectionAdapter(),
+        summary_guard=_guard_ok,
+    )
+
+    async def _fake_shared(*a, **kw):
+        return ()
+
+    monkeypatch.setattr(recall, "_verified_shared_group_sessions", _fake_shared)
+
+    event = SimpleNamespace(
+        unified_msg_origin="qq:FriendMessage:u1",
+        get_message_type=lambda: MessageType.FRIEND_MESSAGE,
+        get_sender_id=lambda: "u1",
+        get_sender_name=lambda: "小明",
+        get_messages=lambda: [],
+        get_extra=lambda k, d=None: d,
+    )
+    req = SimpleNamespace(
+        extra_user_content_parts=[],
+        contexts=[],
+        system_prompt="",
+        _lm_private_phase_ms_v1={},
+    )
+    await recall.handle_memory_recall(event, req, budget=RecallDeadline.start())
+
+    # All 4 scopes merged & deduped (doc 1, 2, 3, 4 -> 4 unique docs) into EXACTLY ONE rerank!
+    assert len(reranker.calls) == 1
+    assert len(reranker.calls[0][1]) == 4
+    assert getattr(req, "_lm_private_hook_outcome_v1") == "ready"
+    assert "rerank" in req._lm_private_phase_ms_v1
+
+
+@pytest.mark.asyncio
+async def test_phases_rewrite_measures_pure_llm_duration_only(monkeypatch):
+    """phases['rewrite'] must reflect pure LLM rewrite duration (~120ms), NOT raw scope wall time (~450ms)."""
+    from astrbot.api.platform import MessageType
+    from astrbot_plugin_dynamics_memory.core.managers.memory_engine_recall import (
+        MemoryEngineRecallMixin,
+    )
+    from astrbot_plugin_dynamics_memory.core.memory_scope import (
+        MemoryAccessPolicy,
+        MemoryReadScope,
+    )
+
+    class SlowBM25:
+        async def search(self, query, k, session_id=None, persona_id=None, **kwargs):
+            await asyncio.sleep(0.45)
+            return [
+                BM25Result(
+                    11,
+                    0.9,
+                    "昨天老王提到的秋叶原拉面店",
+                    {
+                        "status": "active",
+                        "importance": 0.6,
+                        "session_id": "qq:FriendMessage:u2",
+                        "persona_id": "anan",
+                    },
+                )
+            ]
+
+    reranker = FakeRerankProvider(lambda q, doc, idx: 0.92)
+    hybrid = HybridRetriever(
+        SlowBM25(),
+        FakeVector([]),
+        RRFFusion(),
+        config={"rerank_enabled": True, "rerank_min_score": 0.60},
+        rerank_provider_resolver=lambda: reranker,
+    )
+    dual = DualRouteRetriever(
+        hybrid,
+        FakeGraph([]),
+        memory_loader=lambda i: asyncio.sleep(0, result=None),
+        config={"rerank_post_fusion": True},
+    )
+
+    class Engine(MemoryEngineRecallMixin):
+        def __init__(self):
+            self.config = {
+                "recent_memory_count": 0,
+                "rerank_enabled": True,
+                "rerank_post_fusion": True,
+            }
+            self.dual_route_retriever = dual
+            self.hybrid_retriever = hybrid
+            self.atom_retriever = None
+            self.atom_enabled = False
+            self.atom_store = None
+            self.faiss_db = None
+            self._search_cache_enabled = False
+            self._search_cache_ttl = 0.0
+            self._search_cache_max_size = 0
+            self._search_cache_generation = 0
+            self._search_cache = {}
+
+    class StubConfig:
+        def get(self, key, default=None):
+            overrides = {
+                "recall_engine.top_k": 5,
+                "recall_engine.auto_remove_injected": False,
+                "recall_engine.query_rewrite_enabled": True,
+                "recall_engine.query_rewrite_timeout_seconds": 0.12,
+                "filtering_settings.use_persona_filtering": True,
+                "agent_tools.enable_agentic_recall_beta": False,
+            }
+            return overrides.get(key, default)
+
+    class StubMsgUtils:
+        async def resolve_original_input(self, event):
+            return OriginalInput("not_owned", None, None, (), "他昨天说的那家店叫啥")
+
+        async def build_dedup_key(self, *a, **kw):
+            return "k2"
+
+        async def is_duplicate_message(self, *a, **kw):
+            return True
+
+        async def mark_message_processed(self, *a, **kw):
+            pass
+
+    class StubConv:
+        async def get_messages(self, **kw):
+            return [
+                {"role": "user", "sender_name": "老王", "content": "秋叶原拉面不错"}
+            ]
+
+    policy = MemoryAccessPolicy(
+        message_kind="private",
+        write_scope="qq:FriendMessage:u2",
+        write_interaction_type="private",
+        write_visibility="private",
+        read_scopes=(
+            MemoryReadScope(
+                session_ids=("qq:FriendMessage:u2",),
+                interaction_types=None,
+                require_persona=True,
+                read_only=False,
+            ),
+        ),
+    )
+    import astrbot_plugin_dynamics_memory.core.event_handler_modules.memory_recall as mr_mod
+
+    monkeypatch.setattr(mr_mod, "is_event_excluded_by_series", lambda *a, **kw: False)
+    monkeypatch.setattr(mr_mod, "is_event_memory_allowed", lambda *a, **kw: True)
+    monkeypatch.setattr(mr_mod, "is_event_privacy_muted", lambda *a, **kw: False)
+    monkeypatch.setattr(mr_mod, "is_member_privacy_muted", lambda *a, **kw: False)
+
+    async def _fake_persona(*a, **kw):
+        return "anan"
+
+    monkeypatch.setattr(mr_mod, "get_persona_id", _fake_persona)
+    monkeypatch.setattr(mr_mod, "resolve_memory_access_policy", lambda *a, **kw: policy)
+
+    slow_llm = FakeLLMProvider('{"standalone_query":"never"}', delay=2.0)
+    rewriter = QueryRewriter(
+        provider_resolver=lambda: slow_llm,
+        config={"query_rewrite_enabled": True, "query_rewrite_timeout_seconds": 0.12},
+    )
+
+    async def _guard_ok(event, req, source_records, **kw):
+        req._lm_private_summary_validate_v1 = lambda: asyncio.sleep(0, result=True)
+        return True
+
+    recall = MemoryRecall(
+        context=None,
+        config_manager=StubConfig(),
+        memory_engine=Engine(),
+        conversation_manager=StubConv(),
+        message_utils=StubMsgUtils(),
+        injection_adapter=InjectionAdapter(),
+        summary_guard=_guard_ok,
+        query_rewriter=rewriter,
+    )
+
+    async def _fake_shared(*a, **kw):
+        return ()
+
+    monkeypatch.setattr(recall, "_verified_shared_group_sessions", _fake_shared)
+
+    event = SimpleNamespace(
+        unified_msg_origin="qq:FriendMessage:u2",
+        get_message_type=lambda: MessageType.FRIEND_MESSAGE,
+        get_sender_id=lambda: "u2",
+        get_sender_name=lambda: "小明",
+        get_messages=lambda: [],
+        get_extra=lambda k, d=None: d,
+    )
+    req = SimpleNamespace(
+        extra_user_content_parts=[],
+        contexts=[],
+        system_prompt="",
+        _lm_private_phase_ms_v1={},
+    )
+    await recall.handle_memory_recall(event, req, budget=RecallDeadline.start())
+
+    phases = req._lm_private_phase_ms_v1
+    # Pure rewrite timed out at ~120ms; must NOT include the 450ms raw scope wait!
+    assert 80.0 <= phases["rewrite"] <= 280.0, (
+        f"Unexpected rewrite phase timing: {phases}"
+    )
+    assert phases["scope_searches"] >= 400.0
+    # Speculative raw search ran with skip_rerank=True -> unified rerank fired ONCE!
+    assert len(reranker.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_narrative_semantic_telemetry_conditional_rewrite_and_timeout_defaults(
+    monkeypatch,
+):
+    """search_narrative_semantic emits privacy-safe phases telemetry, handles conditional rewrite & local_only, and defaults are tuned."""
+    from astrbot_plugin_dynamics_memory.core.managers.memory_engine_crud import (
+        MemoryEngineCrudMixin,
+    )
+    from astrbot_plugin_dynamics_memory.core.managers.memory_engine_recall import (
+        MemoryEngineRecallMixin,
+    )
+    import astrbot_plugin_dynamics_memory.core.managers.memory_engine_crud as crud_mod
+
+    # 1. Verify tuned timeout defaults across schema & validator
+    schema = json.loads(
+        (STAGING_ROOT / "_conf_schema.json").read_text(encoding="utf-8")
+    )
+    assert schema["recall_engine"]["items"]["rerank_timeout_seconds"]["default"] == 2.5
+    assert (
+        schema["recall_engine"]["items"]["narrative_hybrid_timeout_seconds"]["default"]
+        == 3.2
+    )
+    assert (
+        schema["recall_engine"]["items"]["narrative_total_timeout_seconds"]["default"]
+        == 4.5
+    )
+    assert (
+        schema["graph_memory"]["items"]["graph_route_timeout_seconds"]["default"] == 2.0
+    )
+
+    defaults = validate_config({}).model_dump()
+    assert defaults["recall_engine"]["rerank_timeout_seconds"] == 2.5
+    assert defaults["recall_engine"]["narrative_hybrid_timeout_seconds"] == 3.2
+    assert defaults["recall_engine"]["narrative_total_timeout_seconds"] == 4.5
+    assert defaults["graph_memory"]["graph_route_timeout_seconds"] == 2.0
+
+    # 2. Verify search_narrative_semantic telemetry, privacy, conditional rewrite, and local_only skip
+    secret_query = "他昨天说的那家秘密暗号店SECRET_QUERY_XYZ"
+    secret_doc = "秘密记忆内容SECRET_MEMORY_ABC老王推荐秋叶原拉面"
+    bm25 = FakeBM25(
+        [
+            BM25Result(
+                55,
+                0.9,
+                secret_doc,
+                {
+                    "status": "active",
+                    "importance": 0.6,
+                    "session_id": "qq:group:9",
+                    "persona_id": "anan",
+                },
+            )
+        ]
+    )
+
+    class TrackingVector:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def search(self, query, k, session_id=None, persona_id=None, **kwargs):
+            self.calls.append(query)
+            return []
+
+    tracking_vec = TrackingVector()
+    reranker = FakeRerankProvider(lambda q, doc, idx: 0.91)
+    hybrid = HybridRetriever(
+        bm25,
+        tracking_vec,
+        RRFFusion(),
+        config={"rerank_enabled": True, "rerank_min_score": 0.60},
+        rerank_provider_resolver=lambda: reranker,
+    )
+    dual = DualRouteRetriever(
+        hybrid,
+        FakeGraph([]),
+        memory_loader=lambda i: asyncio.sleep(0, result=None),
+        config={"rerank_post_fusion": True},
+    )
+
+    class NarrativeEngine(MemoryEngineCrudMixin, MemoryEngineRecallMixin):
+        def __init__(self):
+            self.config = {}
+            self.dual_route_retriever = dual
+            self.hybrid_retriever = hybrid
+            self.atom_enabled = False
+            self.atom_store = None
+
+    logged_infos: list[str] = []
+    monkeypatch.setattr(
+        crud_mod.logger,
+        "info",
+        lambda fmt, *args: logged_infos.append(fmt % args if args else str(fmt)),
+    )
+
+    llm = FakeLLMProvider(
+        json.dumps(
+            {
+                "standalone_query": "老王昨天推荐的秋叶原拉面店",
+                "sub_queries": ["秋叶原拉面"],
+                "temporal_intent": "recent",
+                "time_hint_days": 2,
+            },
+            ensure_ascii=False,
+        )
+    )
+    rewriter = QueryRewriter(
+        provider_resolver=lambda: llm,
+        config={"query_rewrite_enabled": True, "query_rewrite_timeout_seconds": 0.55},
+    )
+
+    engine = NarrativeEngine()
+    phases_out: dict[str, float] = {}
+    res = await engine.search_narrative_semantic(
+        secret_query,
+        k=5,
+        origin="qq:group:9",
+        personas=("anan",),
+        phase_timings=phases_out,
+        query_rewriter=rewriter,
+        recent_messages=[{"sender_name": "老王", "content": "秋叶原拉面很香"}],
+    )
+    assert [r.doc_id for r in res] == [55]
+    assert len(llm.calls) == 1
+    # Structured [LMRecall] narrative telemetry emitted with phases and ZERO raw text
+    assert any(
+        "[LMRecall] narrative outcome=ready" in line and "phases=" in line
+        for line in logged_infos
+    )
+    for line in logged_infos:
+        assert "SECRET_QUERY_XYZ" not in line
+        assert "SECRET_MEMORY_ABC" not in line
+    for key in ("rewrite", "doc_route", "graph_route", "rerank", "atom_policy"):
+        assert key in phases_out
+
+    # local_only=True on a fresh query MUST skip rewrite LLM, remote rerank, AND remote vector search!
+    llm_before = len(llm.calls)
+    rerank_before = len(reranker.calls)
+    vec_before = len(tracking_vec.calls)
+    local_phases_check: dict[str, float] = {}
+    local_res = await engine.search_narrative_semantic(
+        "他昨天说的那个全新本地测试问题",
+        k=5,
+        origin="qq:group:9",
+        personas=("anan",),
+        phase_timings=local_phases_check,
+        query_rewriter=rewriter,
+        local_only=True,
+    )
+    assert [r.doc_id for r in local_res] == [55]
+    assert len(llm.calls) == llm_before
+    assert len(reranker.calls) == rerank_before
+    assert len(tracking_vec.calls) == vec_before
+    assert "rerank" not in local_phases_check
+
+    # JSON wake/poke payload MUST skip rewrite LLM call
+    await engine.search_narrative_semantic(
+        '{"event":"poke","initiator_id":"123"}',
+        k=5,
+        origin="qq:group:9",
+        personas=("anan",),
+        query_rewriter=rewriter,
+    )
+    assert len(llm.calls) == llm_before  # unchanged!
+
+
+@pytest.mark.asyncio
+async def test_narrative_recall_context_consolidates_legacy_and_managed_into_single_rerank(
+    monkeypatch,
+):
+    """main.py recall_context runs semantic_legacy + semantic_managed with skip_rerank=True and ONE unified rerank."""
+    import astrbot_plugin_dynamics_memory.main as main_mod
+    from astrbot_plugin_dynamics_memory.core.managers.memory_engine_crud import (
+        MemoryEngineCrudMixin,
+    )
+    from astrbot_plugin_dynamics_memory.core.managers.memory_engine_recall import (
+        MemoryEngineRecallMixin,
+    )
+    from astrbot_plugin_dynamics_memory.core.narrative_api import scope_key
+
+    scope = {
+        "platform": "aiocqhttp",
+        "umo": "aiocqhttp:GroupMessage:777",
+        "persona_id": "anan",
+        "instance_id": "inst1",
+    }
+    managed_origin = scope_key(scope)
+
+    docs_by_origin = {
+        scope["umo"]: [
+            BM25Result(
+                101,
+                0.88,
+                "历史群聊：夏目安安喜欢喝无糖抹茶拿铁",
+                {
+                    "status": "active",
+                    "importance": 0.6,
+                    "session_id": scope["umo"],
+                    "persona_id": "anan",
+                },
+            )
+        ],
+        managed_origin: [
+            BM25Result(
+                202,
+                0.84,
+                "托管记忆：夏目安安提到她最近每天下午都会喝抹茶拿铁",
+                {
+                    "status": "active",
+                    "importance": 0.7,
+                    "session_id": managed_origin,
+                    "persona_id": "anan",
+                },
+            )
+        ],
+    }
+
+    class OriginBM25:
+        async def search(self, query, k, session_id=None, persona_id=None, **kwargs):
+            return list(docs_by_origin.get(session_id, []))[:k]
+
+    reranker = FakeRerankProvider(lambda q, doc, idx: 0.93)
+    hybrid = HybridRetriever(
+        OriginBM25(),
+        FakeVector([]),
+        RRFFusion(),
+        config={"rerank_enabled": True, "rerank_min_score": 0.60},
+        rerank_provider_resolver=lambda: reranker,
+    )
+    dual = DualRouteRetriever(
+        hybrid,
+        FakeGraph([]),
+        memory_loader=lambda i: asyncio.sleep(0, result=None),
+        config={"rerank_post_fusion": True},
+    )
+
+    class FakeNarrativeEngine(MemoryEngineCrudMixin, MemoryEngineRecallMixin):
+        def __init__(self):
+            self.config = {"rerank_enabled": True, "rerank_post_fusion": True}
+            self.dual_route_retriever = dual
+            self.hybrid_retriever = hybrid
+            self.atom_enabled = False
+            self.atom_store = None
+            self.faiss_db = None
+
+        async def search_narrative_history(self, query, k, origins, personas):
+            return []
+
+    class FakeStore:
+        async def recall_narrative_events(self, scope, query, limit):
+            return []
+
+    class FakeConvMgr:
+        def __init__(self):
+            self.store = FakeStore()
+
+        async def get_messages(self, **kw):
+            return []
+
+    class FakeCfg:
+        def get(self, key, default=None):
+            vals = {
+                "recall_engine.top_k": 5,
+                "recall_engine.narrative_total_timeout_seconds": 4.5,
+                "recall_engine.narrative_local_timeout_seconds": 1.0,
+                "recall_engine.narrative_hybrid_timeout_seconds": 3.2,
+                "recall_engine.query_rewrite_enabled": False,
+            }
+            return vals.get(key, default)
+
+    plugin = object.__new__(main_mod.LivingMemoryPlugin)
+    plugin.context = None
+    plugin._terminating = False
+    plugin.config_manager = FakeCfg()
+    plugin.initializer = SimpleNamespace(
+        is_initialized=True,
+        memory_engine=FakeNarrativeEngine(),
+        conversation_manager=FakeConvMgr(),
+        memory_recall=None,
+    )
+    plugin.evidence_service = object()
+    plugin.peek_evidence_revision = lambda s: {
+        "available": True,
+        "correction_revision": "r1",
+    }
+    plugin._authorize_narrative_scope = lambda s: asyncio.sleep(0, result=True)
+    plugin._ready_narrative_baseline = lambda *a, **kw: asyncio.sleep(
+        0, result={"source_refs": [], "typed_items": [], "diagnostic": "empty"}
+    )
+    plugin._revalidate_narrative_candidates = (
+        lambda rows, origins, personas, run_route: asyncio.sleep(0, result=list(rows))
+    )
+    plugin._effective_rerank_status = lambda: {"enabled": True}
+    plugin.get_evidence_view = lambda *a, **kw: asyncio.sleep(
+        0,
+        result={
+            "available": True,
+            "evidence_status": "ready",
+            "scope_key": managed_origin,
+            "correction_revision": "r1",
+            "atoms": [{"atom_id": "a1", "claim": "ok"}],
+            "slots": {
+                "current_evidence": [],
+                "commitments_and_boundaries": [],
+                "recent": [],
+                "historical_claims": [],
+            },
+            "diagnostics": {},
+        },
+    )
+
+    logged: list[str] = []
+    monkeypatch.setattr(
+        main_mod.logger,
+        "info",
+        lambda fmt, *args: logged.append(fmt % args if args else str(fmt)),
+    )
+
+    resp = await plugin.recall_context(
+        scope, "夏目安安喜欢喝什么口味的抹茶拿铁呢", purpose="reply"
+    )
+    assert resp["available"] is True
+    # Both legacy (101) AND managed (202) were merged into EXACTLY ONE rerank call!
+    assert len(reranker.calls) == 1
+    assert len(reranker.calls[0][1]) == 2
+    assert resp["routes"]["historical"] == 1
+    assert resp["routes"]["managed"] == 1
+    # Structured narrative telemetry emitted ONCE with phases and NO raw query/memory text
+    nar_logs = [l for l in logged if "[LMRecall] narrative outcome=" in l]
+    assert len(nar_logs) == 1
+    assert "phases=" in nar_logs[0]
+    assert "rerank" in nar_logs[0]
+    assert "抹茶拿铁" not in nar_logs[0]

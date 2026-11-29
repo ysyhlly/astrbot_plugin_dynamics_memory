@@ -5,9 +5,11 @@
 
 import asyncio
 import contextvars
+import inspect
 import re
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +20,7 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.core.agent.message import TextPart
 
 from ..memory_scope import (
+    CROSS_GROUP_MEMORY_PREFIX,
     classify_umo,
     current_adapter_access,
     fetch_group_culture_context,
@@ -26,6 +29,7 @@ from ..memory_scope import (
     is_event_privacy_muted,
     is_member_privacy_muted,
     is_suspicious_session_id,
+    memory_metadata_matches_policy,
     resolve_memory_access_policy,
     resolve_verified_group_sessions,
 )
@@ -418,6 +422,8 @@ class MemoryRecall:
                 recall_k = self.config_manager.get("recall_engine.top_k", 5)
                 recalled_by_id = {}
                 own_recalled_ids: set[int] = set()
+                cross_group_ids: set[int] = set()
+                cross_group_source_by_id: dict[int, str] = {}
                 source_scope_by_id = {}
                 read_only_by_id = {}
                 # The source guard needs the authenticated persona even when
@@ -491,6 +497,8 @@ class MemoryRecall:
                     temporal_intent: str | None = None,
                     time_hint_days: int | None = None,
                     timings: dict[str, float] | None = None,
+                    skip_rerank: bool = False,
+                    scope_k: int = recall_k,
                 ):
                     all_q = [search_q, *sub_queries]
                     if all_q:
@@ -499,7 +507,7 @@ class MemoryRecall:
                         scope_jobs,
                         deadline,
                         search_q,
-                        recall_k,
+                        scope_k,
                         ctx,
                         req,
                         session_id,
@@ -511,10 +519,14 @@ class MemoryRecall:
                         temporal_intent=temporal_intent,
                         time_hint_days=time_hint_days,
                         phase_timings=timings,
+                        skip_rerank=skip_rerank,
                     )
 
                 phase_timings: dict[str, float] = {}
                 active_search_context = search_context
+                final_temporal_intent: str | None = None
+                final_time_hint_days: int | None = None
+                consolidate_rerank = False
                 try:
                     (
                         should_trigger,
@@ -526,11 +538,20 @@ class MemoryRecall:
                         recent_messages=recent_messages,
                         reply_quote=reply_quote,
                     )
-                    if (
+                    final_temporal_intent = heuristic_temporal
+                    final_time_hint_days = heuristic_days
+                    will_rewrite = (
                         should_trigger
                         and self.query_rewriter.enabled
                         and not local_only
-                    ):
+                    )
+                    consolidate_rerank = (
+                        (not local_only)
+                        and self._can_consolidate_rerank()
+                        and (len(scope_jobs) > 1 or will_rewrite)
+                    )
+                    scope_k = max(recall_k * 2, 10) if consolidate_rerank else recall_k
+                    if will_rewrite:
                         raw_timings: dict[str, float] = {}
                         # Separate context for speculative raw fallback so cancelling
                         # it on rewrite success never pollutes route_failures.
@@ -543,23 +564,32 @@ class MemoryRecall:
                         )
                         if raw_search_context is not None:
                             raw_search_context.embedding_cache = request_emb_cache
-                        rewrite_result, raw_scope_outcomes = await timed_recall_phase(
-                            req,
-                            "rewrite",
-                            self.query_rewriter.rewrite_with_raw_fallback(
+                        (
+                            rewrite_result,
+                            raw_scope_outcomes,
+                        ) = await self.query_rewriter.rewrite_with_raw_fallback(
+                            actual_query,
+                            lambda: _execute_scopes(
                                 actual_query,
-                                lambda: _execute_scopes(
-                                    actual_query,
-                                    ctx=raw_search_context,
-                                    temporal_intent=heuristic_temporal,
-                                    time_hint_days=heuristic_days,
-                                    timings=raw_timings,
-                                ),
-                                recent_messages=recent_messages,
-                                reply_quote=reply_quote,
-                                sender_name=sender_name,
-                                sender_id=sender_id,
+                                ctx=raw_search_context,
+                                temporal_intent=heuristic_temporal,
+                                time_hint_days=heuristic_days,
+                                timings=raw_timings,
+                                skip_rerank=consolidate_rerank,
+                                scope_k=scope_k,
                             ),
+                            recent_messages=recent_messages,
+                            reply_quote=reply_quote,
+                            sender_name=sender_name,
+                            sender_id=sender_id,
+                        )
+                        # Record pure LLM rewrite duration ONLY (excludes raw fallback wall time).
+                        phases_init = getattr(req, "_lm_private_phase_ms_v1", None)
+                        if not isinstance(phases_init, dict):
+                            phases_init = {}
+                            req._lm_private_phase_ms_v1 = phases_init
+                        phases_init["rewrite"] = round(
+                            float(rewrite_result.elapsed_ms), 1
                         )
                         if raw_scope_outcomes is not None:
                             scope_results_list = raw_scope_outcomes
@@ -567,6 +597,8 @@ class MemoryRecall:
                             active_search_context = raw_search_context
                         else:
                             query_for_search = rewrite_result.standalone_query
+                            final_temporal_intent = rewrite_result.temporal_intent
+                            final_time_hint_days = rewrite_result.time_hint_days
                             rewritten_search_context = self._make_search_context(
                                 session_id=session_id,
                                 query=query_for_search,
@@ -586,6 +618,8 @@ class MemoryRecall:
                                 temporal_intent=rewrite_result.temporal_intent,
                                 time_hint_days=rewrite_result.time_hint_days,
                                 timings=phase_timings,
+                                skip_rerank=consolidate_rerank,
+                                scope_k=scope_k,
                             )
                     else:
                         phases_init = getattr(req, "_lm_private_phase_ms_v1", None)
@@ -599,28 +633,13 @@ class MemoryRecall:
                             temporal_intent=heuristic_temporal,
                             time_hint_days=heuristic_days,
                             timings=phase_timings,
+                            skip_rerank=consolidate_rerank,
+                            scope_k=scope_k,
                         )
                 finally:
                     if emb_token is not None:
                         query_embeddings.reset(emb_token)
 
-                phases = getattr(req, "_lm_private_phase_ms_v1", None)
-                if not isinstance(phases, dict):
-                    phases = {}
-                phases["scope_searches"] = round(
-                    (time.monotonic() - phase_started) * 1000, 1
-                )
-                for phase_key in (
-                    "doc_route",
-                    "atom_route",
-                    "graph_route",
-                    "rerank",
-                ):
-                    if phase_key in phase_timings:
-                        phases[phase_key] = round(
-                            phases.get(phase_key, 0.0) + phase_timings[phase_key], 1
-                        )
-                req._lm_private_phase_ms_v1 = phases
                 search_partial = any(
                     outcome["state"] != "completed" for outcome in scope_results_list
                 ) or bool(
@@ -630,12 +649,25 @@ class MemoryRecall:
                     scope_jobs, scope_results_list
                 ):
                     scope_results = outcome["value"]
+                    is_peer_group_scope = bool(
+                        is_group
+                        and scope.read_only
+                        and scope.source_session_id
+                        and scope.source_session_id != session_id
+                    )
                     for result in scope_results:
+                        meta = getattr(result, "metadata", None)
+                        meta = meta if isinstance(meta, dict) else {}
+                        if is_group and self._is_private_memory_metadata(meta):
+                            continue
                         existing = recalled_by_id.get(result.doc_id)
-                        if (
-                            existing is None
-                            or result.final_score > existing.final_score
-                        ):
+                        is_better = existing is None or (
+                            (result.rrf_score, result.final_score)
+                            > (existing.rrf_score, existing.final_score)
+                            if consolidate_rerank
+                            else result.final_score > existing.final_score
+                        )
+                        if is_better:
                             recalled_by_id[result.doc_id] = result
                             source_scope_by_id[int(result.doc_id)] = (
                                 self._search_scope_identity(
@@ -646,17 +678,62 @@ class MemoryRecall:
                                     scope.source_session_id,
                                 )
                             )
-                            read_only_by_id[int(result.doc_id)] = bool(scope.read_only)
+                            if int(result.doc_id) not in own_recalled_ids:
+                                read_only_by_id[int(result.doc_id)] = bool(
+                                    scope.read_only
+                                )
+                        if (
+                            is_peer_group_scope
+                            and int(result.doc_id) not in own_recalled_ids
+                        ):
+                            cross_group_ids.add(int(result.doc_id))
+                            cross_group_source_by_id[int(result.doc_id)] = str(
+                                scope.source_session_id
+                            )
                         if not scope.read_only:
                             own_recalled_ids.add(int(result.doc_id))
-                recalled_memories = sorted(
-                    recalled_by_id.values(),
-                    key=lambda result: result.final_score,
-                    reverse=True,
-                )[:recall_k]
-                if recalled_memories and getattr(self, "context", None) is not None:
+                            read_only_by_id[int(result.doc_id)] = False
+                            cross_group_ids.discard(int(result.doc_id))
+                            cross_group_source_by_id.pop(int(result.doc_id), None)
+
+                merged_candidates = list(recalled_by_id.values())
+                if is_group and merged_candidates:
+                    tagged_candidates = []
+                    for mem in merged_candidates:
+                        meta = getattr(mem, "metadata", None)
+                        meta = dict(meta) if isinstance(meta, dict) else {}
+                        if self._is_private_memory_metadata(meta):
+                            continue
+                        doc_id_int = int(getattr(mem, "doc_id", 0) or 0)
+                        mem_umo = str(
+                            cross_group_source_by_id.get(doc_id_int)
+                            or meta.get("source_session_id")
+                            or meta.get("session_id")
+                            or ""
+                        ).strip()
+                        is_cross = bool(
+                            doc_id_int in cross_group_ids
+                            or (
+                                read_only_by_id.get(doc_id_int, False)
+                                and mem_umo
+                                and mem_umo != session_id
+                            )
+                        )
+                        if is_cross:
+                            meta["is_cross_group"] = True
+                            if mem_umo:
+                                meta["source_umo"] = mem_umo
+                        else:
+                            meta["is_cross_group"] = False
+                        try:
+                            mem = replace(mem, metadata=meta)
+                        except TypeError:
+                            mem.metadata = meta
+                        tagged_candidates.append(mem)
+                    merged_candidates = tagged_candidates
+                if merged_candidates and getattr(self, "context", None) is not None:
                     filtered_recalled = []
-                    for mem in recalled_memories:
+                    for mem in merged_candidates:
                         meta = getattr(mem, "metadata", None)
                         mem_sender = (
                             str(meta.get("sender_id") or "").strip()
@@ -677,7 +754,65 @@ class MemoryRecall:
                         ):
                             continue
                         filtered_recalled.append(mem)
-                    recalled_memories = filtered_recalled
+                    merged_candidates = filtered_recalled
+
+                has_cross_group_scopes = is_group and any(
+                    scope.read_only
+                    and scope.source_session_id
+                    and scope.source_session_id != session_id
+                    for scope, _, _, _ in scope_jobs
+                )
+                max_cross_group_results = (
+                    max(1, recall_k // 2) if has_cross_group_scopes else None
+                )
+
+                if consolidate_rerank and merged_candidates:
+                    recalled_memories = await self._run_consolidated_rerank(
+                        query_for_search,
+                        merged_candidates,
+                        recall_k,
+                        execution_context=active_search_context,
+                        current_session_id=session_id,
+                        current_sender_id=sender_id,
+                        current_sender_name=sender_name,
+                        temporal_intent=final_temporal_intent,
+                        time_hint_days=final_time_hint_days,
+                        phase_timings=phase_timings,
+                        max_cross_group_results=max_cross_group_results,
+                    )
+                else:
+                    recalled_memories = sorted(
+                        merged_candidates,
+                        key=lambda result: result.final_score,
+                        reverse=True,
+                    )
+                    if max_cross_group_results is not None:
+                        recalled_memories = self._apply_cross_group_slot_cap(
+                            recalled_memories,
+                            recall_k,
+                            session_id,
+                            max_cross_group_results,
+                        )
+                    else:
+                        recalled_memories = recalled_memories[:recall_k]
+
+                phases = getattr(req, "_lm_private_phase_ms_v1", None)
+                if not isinstance(phases, dict):
+                    phases = {}
+                phases["scope_searches"] = round(
+                    (time.monotonic() - phase_started) * 1000, 1
+                )
+                for phase_key in (
+                    "doc_route",
+                    "atom_route",
+                    "graph_route",
+                    "rerank",
+                ):
+                    if phase_key in phase_timings:
+                        phases[phase_key] = round(
+                            phases.get(phase_key, 0.0) + phase_timings[phase_key], 1
+                        )
+                req._lm_private_phase_ms_v1 = phases
                 for scope in access_policy.read_scopes:
                     if (
                         not scope.read_only
@@ -700,16 +835,53 @@ class MemoryRecall:
                     )
 
                     # 格式化并注入记忆
-                    memory_list = [
-                        {
-                            "id": getattr(mem, "doc_id", None),
-                            "content": mem.content,
-                            "score": mem.final_score,
-                            "metadata": mem.metadata,
-                            "timestamp": mem.metadata.get("create_time"),
-                        }
-                        for mem in recalled_memories
-                    ]
+                    memory_list = []
+                    for mem in recalled_memories:
+                        mem_meta = (
+                            dict(mem.metadata)
+                            if isinstance(getattr(mem, "metadata", None), dict)
+                            else {}
+                        )
+                        mem_doc_id = getattr(mem, "doc_id", None)
+                        mem_source_umo = str(
+                            mem_meta.get("source_umo")
+                            or mem_meta.get("source_session_id")
+                            or mem_meta.get("session_id")
+                            or session_id
+                        ).strip()
+                        is_cross = bool(
+                            is_group
+                            and (
+                                mem_meta.get("is_cross_group") is True
+                                or (
+                                    isinstance(mem_doc_id, int)
+                                    and mem_doc_id in cross_group_ids
+                                )
+                                or (
+                                    isinstance(mem_doc_id, int)
+                                    and read_only_by_id.get(mem_doc_id, False)
+                                    and mem_source_umo
+                                    and mem_source_umo != session_id
+                                )
+                            )
+                        )
+                        item_content = str(getattr(mem, "content", "") or "")
+                        if is_cross:
+                            mem_meta["is_cross_group"] = True
+                            mem_meta["source_umo"] = mem_source_umo
+                            if not item_content.startswith(CROSS_GROUP_MEMORY_PREFIX):
+                                item_content = CROSS_GROUP_MEMORY_PREFIX + item_content
+                        memory_list.append(
+                            {
+                                "id": mem_doc_id,
+                                "content": item_content,
+                                "score": mem.final_score,
+                                "metadata": mem_meta,
+                                "timestamp": mem_meta.get("create_time"),
+                                "is_cross_group": is_cross,
+                                "source_umo": mem_source_umo,
+                            }
+                        )
 
                     if self.evidence_filter:
                         try:
@@ -1360,6 +1532,190 @@ class MemoryRecall:
         except Exception:
             pass
 
+    def _can_consolidate_rerank(self) -> bool:
+        dual = getattr(self.memory_engine, "dual_route_retriever", None)
+        if dual is not None and callable(
+            getattr(dual, "rerank_merged_candidates", None)
+        ):
+            can_fn = getattr(dual, "_can_post_fusion_rerank", None)
+            if callable(can_fn):
+                return bool(can_fn(False))
+            doc = getattr(dual, "document_retriever", None)
+            return bool(
+                getattr(doc, "rerank_enabled", False)
+                and getattr(doc, "rerank_provider_resolver", None) is not None
+            )
+        hybrid = getattr(self.memory_engine, "hybrid_retriever", None)
+        if hybrid is not None and callable(
+            getattr(hybrid, "score_rerank_candidates", None)
+        ):
+            return bool(
+                getattr(hybrid, "rerank_enabled", False)
+                and getattr(hybrid, "rerank_provider_resolver", None) is not None
+            )
+        return False
+
+    @staticmethod
+    def _is_private_memory_metadata(metadata: Any) -> bool:
+        if not isinstance(metadata, dict):
+            return False
+        if metadata.get("memory_visibility") == "private":
+            return True
+        if metadata.get("interaction_type") == "private_chat":
+            return True
+        origin = metadata.get("source_session_id") or metadata.get("session_id")
+        return classify_umo(origin) == "private"
+
+    @staticmethod
+    def _apply_cross_group_slot_cap(
+        candidates: list[Any],
+        k: int,
+        current_session_id: str | None,
+        max_cross_group_results: int | None,
+    ) -> list[Any]:
+        if k <= 0 or not candidates:
+            return []
+        if max_cross_group_results is None:
+            return candidates[:k]
+        cap = max(0, int(max_cross_group_results))
+        same_group: list[Any] = []
+        cross_group: list[Any] = []
+
+        def _item_is_cross(item: Any) -> bool:
+            meta = getattr(item, "metadata", None)
+            meta = meta if isinstance(meta, dict) else {}
+            if meta.get("is_cross_group") is False:
+                return False
+            if meta.get("is_cross_group") is True:
+                return True
+            item_umo = str(
+                meta.get("source_umo")
+                or meta.get("source_session_id")
+                or meta.get("session_id")
+                or ""
+            ).strip()
+            return bool(
+                current_session_id and item_umo and item_umo != current_session_id
+            )
+
+        for item in candidates:
+            if _item_is_cross(item):
+                cross_group.append(item)
+            else:
+                same_group.append(item)
+        # Prioritize same-group results; allow up to `cap` cross-group results.
+        selected: list[Any] = []
+        cross_used = 0
+        for item in candidates:
+            if len(selected) >= k:
+                break
+            if _item_is_cross(item):
+                if cross_used >= cap:
+                    continue
+                cross_used += 1
+            selected.append(item)
+        # Ensure current-group items are not crowded out if cross-group filled earlier slots
+        if len(selected) < k:
+            selected_ids = {getattr(item, "doc_id", id(item)) for item in selected}
+            for item in same_group:
+                if len(selected) >= k:
+                    break
+                if getattr(item, "doc_id", id(item)) not in selected_ids:
+                    selected.append(item)
+                    selected_ids.add(getattr(item, "doc_id", id(item)))
+        return selected[:k]
+
+    async def _run_consolidated_rerank(
+        self,
+        query: str,
+        candidates: list[Any],
+        k: int,
+        *,
+        execution_context=None,
+        current_session_id: str | None = None,
+        current_sender_id: str | None = None,
+        current_sender_name: str | None = None,
+        temporal_intent: str | None = None,
+        time_hint_days: int | None = None,
+        phase_timings: dict[str, float] | None = None,
+        max_cross_group_results: int | None = None,
+    ) -> list[Any]:
+        dual = getattr(self.memory_engine, "dual_route_retriever", None)
+        if dual is not None and callable(
+            getattr(dual, "rerank_merged_candidates", None)
+        ):
+            rerank_fn = dual.rerank_merged_candidates
+            extra_kw: dict[str, Any] = {}
+            if max_cross_group_results is not None:
+                try:
+                    if (
+                        "max_cross_group_results"
+                        in inspect.signature(rerank_fn).parameters
+                    ):
+                        extra_kw["max_cross_group_results"] = max_cross_group_results
+                except (TypeError, ValueError):
+                    pass
+            ranked = await rerank_fn(
+                query,
+                candidates,
+                k,
+                execution_context=execution_context,
+                current_session_id=current_session_id,
+                current_sender_id=current_sender_id,
+                current_sender_name=current_sender_name,
+                temporal_intent=temporal_intent,
+                time_hint_days=time_hint_days,
+                phase_timings=phase_timings,
+                **extra_kw,
+            )
+            if (
+                max_cross_group_results is not None
+                and "max_cross_group_results" not in extra_kw
+            ):
+                return self._apply_cross_group_slot_cap(
+                    ranked, k, current_session_id, max_cross_group_results
+                )
+            return ranked
+        hybrid = getattr(self.memory_engine, "hybrid_retriever", None)
+        if hybrid is not None and callable(
+            getattr(hybrid, "score_rerank_candidates", None)
+        ):
+            ordered = sorted(
+                candidates,
+                key=lambda r: (
+                    getattr(r, "rrf_score", 0.0),
+                    getattr(r, "final_score", 0.0),
+                    -int(getattr(r, "doc_id", 0) or 0),
+                ),
+                reverse=True,
+            )
+            pool_size = max(k, min(hybrid.effective_rerank_candidates(), len(ordered)))
+            rerank_started = time.monotonic()
+            ranked, meta = await hybrid.score_rerank_candidates(
+                query,
+                ordered[:pool_size],
+                pool_size,
+                compact=True,
+                apply_threshold=True,
+                confidence_target_k=k,
+            )
+            if phase_timings is not None:
+                elapsed = round((time.monotonic() - rerank_started) * 1000, 1)
+                phase_timings["rerank"] = round(
+                    phase_timings.get("rerank", 0.0) + elapsed, 1
+                )
+            if meta.get("reranked"):
+                eff_k = min(k, int(meta.get("effective_k", k)))
+                if eff_k <= 0:
+                    return []
+                return self._apply_cross_group_slot_cap(
+                    ranked, eff_k, current_session_id, max_cross_group_results
+                )
+        fallback_ordered = sorted(candidates, key=lambda r: r.final_score, reverse=True)
+        return self._apply_cross_group_slot_cap(
+            fallback_ordered, k, current_session_id, max_cross_group_results
+        )
+
     async def _run_scope_searches(
         self,
         jobs,
@@ -1378,18 +1734,237 @@ class MemoryRecall:
         temporal_intent: str | None = None,
         time_hint_days: int | None = None,
         phase_timings: dict[str, float] | None = None,
+        skip_rerank: bool = False,
     ):
-        """Collect completed scopes by the search cutoff, with three reads at a time."""
-        outcomes = [{"state": "timeout", "value": []} for _ in jobs]
-        jobs = iter(enumerate(jobs))
-        active = {}
+        """Collect completed scopes by the search cutoff, batching homogeneous
+        read-only shared-group scopes into a single multi-scope query when
+        DualRouteRetriever supports ``session_ids`` / ``source_session_ids``.
+        """
+        job_list = list(jobs)
+        outcomes = [{"state": "timeout", "value": []} for _ in job_list]
+        per_task_timings: list[dict[str, float]] = []
+
+        dual_ret = getattr(self.memory_engine, "dual_route_retriever", None)
+        dual_search = getattr(dual_ret, "search", None)
+        dual_supports_multi_scope = False
+        if callable(dual_search):
+            try:
+                _dual_params = set(inspect.signature(dual_search).parameters)
+                dual_supports_multi_scope = (
+                    "session_ids" in _dual_params
+                    and "source_session_ids" in _dual_params
+                )
+            except (TypeError, ValueError):
+                dual_supports_multi_scope = False
+
+        # Group homogeneous read-only shared-group scopes (2+) into one batched task
+        batched_groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = {}
+        if dual_supports_multi_scope:
+            for idx, job_entry in enumerate(job_list):
+                scope, _sel_sess, search_persona, interaction = job_entry
+                src_sid = str(getattr(scope, "source_session_id", "") or "").strip()
+                if getattr(scope, "read_only", False) and src_sid:
+                    inter_key = (
+                        tuple(interaction)
+                        if isinstance(interaction, (list, tuple))
+                        else interaction
+                    )
+                    excl_key = tuple(getattr(scope, "excluded_session_ids", None) or ())
+                    g_key = (
+                        search_persona,
+                        inter_key,
+                        getattr(scope, "source_platform", None),
+                        excl_key,
+                    )
+                    batched_groups.setdefault(g_key, []).append((idx, job_entry))
+
+        batched_indices: set[int] = set()
+        work_units: list[tuple[str, Any]] = []
+        emitted_groups: set[tuple[Any, ...]] = set()
+        for idx, job_entry in enumerate(job_list):
+            if idx in batched_indices:
+                continue
+            scope, _sel_sess, search_persona, interaction = job_entry
+            src_sid = str(getattr(scope, "source_session_id", "") or "").strip()
+            if (
+                dual_supports_multi_scope
+                and getattr(scope, "read_only", False)
+                and src_sid
+            ):
+                inter_key = (
+                    tuple(interaction)
+                    if isinstance(interaction, (list, tuple))
+                    else interaction
+                )
+                excl_key = tuple(getattr(scope, "excluded_session_ids", None) or ())
+                g_key = (
+                    search_persona,
+                    inter_key,
+                    getattr(scope, "source_platform", None),
+                    excl_key,
+                )
+                grp = batched_groups.get(g_key, [])
+                if len(grp) >= 2 and g_key not in emitted_groups:
+                    emitted_groups.add(g_key)
+                    for g_idx, _ in grp:
+                        batched_indices.add(g_idx)
+                    work_units.append(("batched", grp))
+                    continue
+            work_units.append(("single", (idx, job_entry)))
+
+        units_iter = iter(work_units)
+        active: dict[asyncio.Task, tuple[str, Any]] = {}
+
+        def _submit_batched_group(grp: list[tuple[int, Any]]):
+            first_scope, first_sel, search_persona, interaction = grp[0][1]
+            origins_by_index: list[tuple[int, str]] = [
+                (g_idx, str(entry[0].source_session_id).strip()) for g_idx, entry in grp
+            ]
+            batch_origins = tuple(dict.fromkeys(orig for _, orig in origins_by_index))
+            allowed_origin_set = set(batch_origins)
+            excluded_sessions = getattr(first_scope, "excluded_session_ids", None)
+            identity = self._search_scope_identity(
+                req,
+                session_id,
+                first_sel,
+                persona_id,
+                "|".join(batch_origins),
+            )
+            scoped_context = (
+                context.for_scope(identity, self._scope_revision(identity))
+                if context
+                else None
+            )
+            local_timings: dict[str, float] = {}
+            per_task_timings.append(local_timings)
+
+            async def _read_batched():
+                retrieval_ctx = scoped_context
+                if getattr(scoped_context, "remote_deadline", None) is not None:
+                    b = scoped_context.budget
+                    reserve = min(0.6, b.search_remaining() * 0.30)
+                    retrieval_ctx = scoped_context.with_deadline(
+                        b.search_deadline - reserve
+                    )
+                call_kw: dict[str, Any] = {
+                    "interaction_type": interaction,
+                    "source_platform": first_scope.source_platform,
+                    "session_ids": batch_origins,
+                    "source_session_ids": batch_origins,
+                    "execution_context": retrieval_ctx,
+                    "skip_rerank": bool(skip_rerank),
+                    "phase_timings": local_timings,
+                }
+                if excluded_sessions:
+                    call_kw["excluded_session_ids"] = tuple(excluded_sessions)
+                if sub_queries:
+                    call_kw["sub_queries"] = tuple(sub_queries)
+                if current_session_id is not None:
+                    call_kw["current_session_id"] = current_session_id
+                if current_sender_id is not None:
+                    call_kw["current_sender_id"] = current_sender_id
+                if current_sender_name is not None:
+                    call_kw["current_sender_name"] = current_sender_name
+                if temporal_intent is not None:
+                    call_kw["temporal_intent"] = temporal_intent
+                if time_hint_days is not None:
+                    call_kw["time_hint_days"] = time_hint_days
+                batch_k = max(k * 2, 10)
+                raw_rows = await dual_ret.search(
+                    query,
+                    batch_k,
+                    None,
+                    search_persona,
+                    **call_kw,
+                )
+                filtered = []
+                for row in raw_rows or []:
+                    meta = getattr(row, "metadata", None)
+                    if not isinstance(meta, dict):
+                        continue
+                    if self._is_private_memory_metadata(meta):
+                        continue
+                    row_orig = str(
+                        meta.get("source_session_id") or meta.get("session_id") or ""
+                    ).strip()
+                    if row_orig not in allowed_origin_set:
+                        continue
+                    if search_persona:
+                        meta_persona = str(meta.get("persona_id") or "").strip()
+                        if meta_persona and meta_persona != search_persona:
+                            continue
+                    if not memory_metadata_matches_policy(
+                        meta,
+                        interaction_type=interaction,
+                        source_platform=first_scope.source_platform,
+                        source_session_id=row_orig,
+                        excluded_session_ids=excluded_sessions,
+                    ):
+                        continue
+                    filtered.append(row)
+                policy_filter = getattr(
+                    self.memory_engine, "_filter_by_retrieval_policy", None
+                )
+                if callable(policy_filter):
+                    filtered = policy_filter(filtered)
+                apply_atom = getattr(self.memory_engine, "_apply_atom_policy", None)
+                if callable(apply_atom) and filtered:
+                    ap_started = time.monotonic()
+                    filtered = await apply_atom(filtered)
+                    local_timings["atom_policy"] = round(
+                        local_timings.get("atom_policy", 0.0)
+                        + (time.monotonic() - ap_started) * 1000,
+                        1,
+                    )
+                by_origin: dict[str, list[Any]] = {o: [] for o in batch_origins}
+                for row in filtered:
+                    meta = getattr(row, "metadata", None)
+                    if not isinstance(meta, dict):
+                        continue
+                    row_orig = str(
+                        meta.get("source_session_id") or meta.get("session_id") or ""
+                    ).strip()
+                    if row_orig in by_origin:
+                        by_origin[row_orig].append(row)
+                return time.monotonic(), by_origin
+
+            task_context = contextvars.Context()
+            task_context.run(current_adapter_access.set, current_adapter_access.get())
+            current_emb_cache = query_embeddings.get()
+            if current_emb_cache is not None:
+                task_context.run(query_embeddings.set, current_emb_cache)
+            if self.recall_runtime is not None:
+                return self.recall_runtime.submit_scope(
+                    _read_batched, context=task_context
+                )
+            if len(self._scope_tasks) >= 16:
+                return None
+            task = asyncio.create_task(_read_batched(), context=task_context)
+            self._scope_tasks.add(task)
+
+            def _completed(done):
+                self._scope_tasks.discard(done)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_completed, context=contextvars.Context())
+            return task
 
         def fill_slots():
             while len(active) < 3 and deadline.search_remaining() > 0:
-                job = next(jobs, None)
-                if job is None:
+                unit = next(units_iter, None)
+                if unit is None:
                     break
-                index, (scope, selected_session, search_persona, interaction) = job
+                kind, payload = unit
+                if kind == "batched":
+                    task = _submit_batched_group(payload)
+                    if task is None:
+                        for g_idx, _ in payload:
+                            outcomes[g_idx]["state"] = "busy"
+                    else:
+                        active[task] = ("batched", payload)
+                    continue
+                index, (scope, selected_session, search_persona, interaction) = payload
                 identity = self._search_scope_identity(
                     req,
                     session_id,
@@ -1421,7 +1996,11 @@ class MemoryRecall:
                 if time_hint_days is not None:
                     extra_kwargs["time_hint_days"] = time_hint_days
                 if phase_timings is not None:
-                    extra_kwargs["phase_timings"] = phase_timings
+                    local_timings: dict[str, float] = {}
+                    per_task_timings.append(local_timings)
+                    extra_kwargs["phase_timings"] = local_timings
+                if skip_rerank:
+                    extra_kwargs["skip_rerank"] = True
                 task = self._submit_scope_search(
                     query=query,
                     k=k,
@@ -1439,7 +2018,7 @@ class MemoryRecall:
                 if task is None:
                     outcomes[index]["state"] = "busy"
                 else:
-                    active[task] = index
+                    active[task] = ("single", index)
 
         try:
             fill_slots()
@@ -1452,26 +2031,59 @@ class MemoryRecall:
                 if not done:
                     break
                 for task in done:
-                    index = active.pop(task)
+                    kind, payload = active.pop(task)
                     if task.cancelled():
                         continue
                     try:
                         finished, value = task.result()
                     except Exception as exc:
-                        outcomes[index]["state"] = "error"
+                        if kind == "batched":
+                            for g_idx, _ in payload:
+                                outcomes[g_idx]["state"] = "error"
+                        else:
+                            outcomes[payload]["state"] = "error"
                         logger.debug(
                             "[LMRecall] route=memory_scope outcome=error exception_type=%s",
                             type(exc).__name__,
                         )
                     else:
                         if finished <= deadline.search_deadline:
-                            outcomes[index] = {"state": "completed", "value": value}
+                            if kind == "batched":
+                                by_origin = value if isinstance(value, dict) else {}
+                                for g_idx, entry in payload:
+                                    orig = str(entry[0].source_session_id).strip()
+                                    outcomes[g_idx] = {
+                                        "state": "completed",
+                                        "value": list(by_origin.get(orig, []))[:k],
+                                    }
+                            else:
+                                outcomes[payload] = {
+                                    "state": "completed",
+                                    "value": value,
+                                }
                 fill_slots()
         finally:
             # Store reads have no request reference. The owner holds their slots
             # until cleanup finishes, without spending the validation reserve.
             for task in active:
                 task.cancel()
+            if phase_timings is not None and per_task_timings:
+                for p_key in (
+                    "doc_route",
+                    "atom_route",
+                    "graph_route",
+                    "atom_policy",
+                    "rerank",
+                ):
+                    vals = [
+                        float(t[p_key])
+                        for t in per_task_timings
+                        if isinstance(t, dict) and p_key in t
+                    ]
+                    if vals:
+                        phase_timings[p_key] = round(
+                            phase_timings.get(p_key, 0.0) + max(vals), 1
+                        )
         return outcomes
 
     def _submit_scope_search(self, **search_kwargs):
@@ -1493,6 +2105,7 @@ class MemoryRecall:
                         "temporal_intent",
                         "time_hint_days",
                         "phase_timings",
+                        "skip_rerank",
                     }
                 }
                 result = await search(**legacy_kwargs)

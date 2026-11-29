@@ -58,6 +58,25 @@ class GraphRetriever:
         self.score_gamma = float(self.config.get("graph_score_gamma", 0.15))
         self.score_delta = float(self.config.get("graph_score_delta", 0.1))
 
+    def _sync_keyword_config(self) -> None:
+        """Propagate runtime graph expansion caps from ``self.config`` to keyword route."""
+        kw = self.keyword_retriever
+        cfg = self.config
+        if not isinstance(cfg, dict) or kw is None:
+            return
+        if "graph_max_edges_per_node" in cfg and hasattr(kw, "max_edges_per_node"):
+            kw.max_edges_per_node = max(1, int(cfg["graph_max_edges_per_node"]))
+        if "graph_max_entries_per_node" in cfg and hasattr(kw, "max_entries_per_node"):
+            kw.max_entries_per_node = max(1, int(cfg["graph_max_entries_per_node"]))
+        if "graph_hub_degree_threshold" in cfg and hasattr(kw, "hub_degree_threshold"):
+            kw.hub_degree_threshold = max(1, int(cfg["graph_hub_degree_threshold"]))
+        if "graph_hub_canonical_values" in cfg and hasattr(kw, "hub_canonical_values"):
+            raw = cfg["graph_hub_canonical_values"]
+            if raw is not None:
+                kw.hub_canonical_values = frozenset(
+                    str(v).strip().casefold() for v in raw if str(v or "").strip()
+                )
+
     async def search(
         self,
         query: str,
@@ -71,11 +90,14 @@ class GraphRetriever:
         diagnostics: dict[str, Any] | None = None,
         relevance_only: bool = False,
         excluded_session_ids: tuple[str, ...] | None = None,
+        *,
+        local_only: bool = False,
     ) -> list[GraphResult]:
         """Run graph keyword and vector retrieval in parallel."""
         if not query or not query.strip():
             return []
 
+        self._sync_keyword_config()
         timeout = self.config.get("retrieval_timeout_seconds", 10.0)
         retrieval_context = execution_context
         if getattr(execution_context, "remote_deadline", None) is not None:
@@ -139,6 +161,7 @@ class GraphRetriever:
                 vector_filters,
             )
             if source_session_id is None
+            and not local_only
             and getattr(execution_context, "local_only", False) is not True
             else asyncio.sleep(0, result=([], None))
         )

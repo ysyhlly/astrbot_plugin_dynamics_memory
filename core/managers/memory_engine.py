@@ -354,7 +354,7 @@ class MemoryEngine(
                     "graph_route_timeout_seconds",
                     self.config.get(
                         "graph_route_timeout",
-                        getattr(dr, "graph_route_timeout", 1.5),
+                        getattr(dr, "graph_route_timeout", 2.0),
                     ),
                 )
             )

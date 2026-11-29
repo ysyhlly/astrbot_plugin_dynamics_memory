@@ -27,6 +27,7 @@ import json
 import re
 import time
 from collections.abc import AsyncGenerator
+from dataclasses import replace
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any
@@ -49,12 +50,16 @@ from .core.i18n_backend import init as i18n_init
 from .core.i18n_backend import t
 from .core.managers.backup_manager import BackupManager
 from .core.memory_scope import (
+    CROSS_GROUP_MEMORY_PREFIX,
     adapter_access,
+    classify_umo,
     get_effective_series_shared_config,
     is_event_excluded_by_series,
     is_event_memory_allowed,
     is_event_privacy_muted,
     is_member_privacy_muted,
+    resolve_cross_group_peer_sources,
+    resolve_verified_shared_group_sources_for_scope,
 )
 from .core.narrative_api import is_managed_event, scope_key
 from .core.page_api import PluginPageApi
@@ -98,6 +103,9 @@ _HISTORY_LOOKUP = re.compile(
     r"还记得|记不记得|你记得|回忆|回顾|上次|当时|以前|之前|前几天|昨天|原话|原文|"
     r"\b(?:remember|recall|last time|previously|yesterday|verbatim)\b",
     re.IGNORECASE,
+)
+UNVERIFIED_SUMMARY_FALLBACK_PREFIX = (
+    "[记忆摘要参考，非已核验原话，请勿直接当作原话复述]\n"
 )
 _MIN_ASTRBOT_VERSION = "4.29.4"
 _ASTRBOT_DISTRIBUTION_NAMES = ("AstrBot", "astrbot")
@@ -398,18 +406,56 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                     sidecar = EvidenceSidecar(
                         Path(data_dir) / "evidence_sidecar.sqlite3"
                     )
-                    service = EvidenceViewService(
-                        sidecar=sidecar,
-                        scope_key_fn=scope_key,
-                        derive_callback=self._derive_evidence_materials,
-                        queue_size=128,
-                        per_scope_hourly_limit=24,
-                        material_loader=self._load_evidence_material,
-                        conversation_row_loader=self._load_conversation_row_evidence,
-                        event_loader=self._load_archived_evidence_event,
-                        material_policy=self._evidence_material_policy,
-                        owner_readiness=self._blocking_policy_gate.owner_ready,
+                    per_scope_hourly_limit = max(
+                        1,
+                        int(
+                            self.config_manager.get(
+                                "evidence_sidecar.per_scope_hourly_limit", 60
+                            )
+                            or 60
+                        ),
                     )
+                    max_pending_per_scope = max(
+                        10,
+                        int(
+                            self.config_manager.get(
+                                "evidence_sidecar.max_pending_per_scope", 500
+                            )
+                            or 500
+                        ),
+                    )
+                    stale_queue_days = max(
+                        1,
+                        int(
+                            self.config_manager.get(
+                                "evidence_sidecar.stale_queue_days", 7
+                            )
+                            or 7
+                        ),
+                    )
+                    service_kwargs: dict[str, Any] = {
+                        "sidecar": sidecar,
+                        "scope_key_fn": scope_key,
+                        "derive_callback": self._derive_evidence_materials,
+                        "queue_size": 128,
+                        "per_scope_hourly_limit": per_scope_hourly_limit,
+                        "material_loader": self._load_evidence_material,
+                        "conversation_row_loader": self._load_conversation_row_evidence,
+                        "event_loader": self._load_archived_evidence_event,
+                        "material_policy": self._evidence_material_policy,
+                        "owner_readiness": self._blocking_policy_gate.owner_ready,
+                    }
+                    try:
+                        svc_params = inspect.signature(
+                            EvidenceViewService.__init__
+                        ).parameters
+                    except (TypeError, ValueError):
+                        svc_params = {}
+                    if "max_pending_per_scope" in svc_params:
+                        service_kwargs["max_pending_per_scope"] = max_pending_per_scope
+                    if "stale_queue_days" in svc_params:
+                        service_kwargs["stale_queue_days"] = stale_queue_days
+                    service = EvidenceViewService(**service_kwargs)
                     await service.initialize()
                     self.evidence_service = service
                     self._blocking_policy_gate.wakeup = service.defer_policy_wakeup
@@ -1234,6 +1280,7 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
         materials: list[dict] | None = None,
         typed_items: list[dict] | None = None,
         allow_derivation: bool = True,
+        priority: int | None = None,
     ) -> dict:
         request_started = time.perf_counter()
         if self._terminating:
@@ -1272,16 +1319,27 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
             scope, combined_materials
         )
         refs_done = time.perf_counter()
-        view = await self.evidence_service.get_evidence_view(
-            scope,
-            source_refs=resolved_refs,
-            purpose=purpose,
-            card_version=card_version,
-            conversation_id=conversation_id,
-            snapshot_fingerprint=snapshot_fingerprint,
-            typed_items=combined_typed_items,
-            allow_derivation=allow_derivation,
-        )
+        view_kwargs: dict[str, Any] = {
+            "source_refs": resolved_refs,
+            "purpose": purpose,
+            "card_version": card_version,
+            "conversation_id": conversation_id,
+            "snapshot_fingerprint": snapshot_fingerprint,
+            "typed_items": combined_typed_items,
+            "allow_derivation": allow_derivation,
+        }
+        if priority is not None:
+            try:
+                if (
+                    "priority"
+                    in inspect.signature(
+                        self.evidence_service.get_evidence_view
+                    ).parameters
+                ):
+                    view_kwargs["priority"] = priority
+            except (TypeError, ValueError):
+                pass
+        view = await self.evidence_service.get_evidence_view(scope, **view_kwargs)
         if rejected:
             diagnostics = dict(view.get("diagnostics", {}))
             diagnostics["source_refs_rejected"] = (
@@ -1304,6 +1362,7 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
         scope: dict | None = None,
         purpose: str = "reply",
         card_version: str = "",
+        priority: int = 0,
     ) -> dict:
         if (
             self._terminating
@@ -1321,8 +1380,23 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                 "material_ids": [],
             }
         resolved, rejected = await self._resolve_evidence_source_refs(scope, materials)
+        queue_kwargs: dict[str, Any] = {
+            "scope": scope,
+            "purpose": purpose,
+            "card_version": card_version,
+        }
+        try:
+            if (
+                "priority"
+                in inspect.signature(
+                    self.evidence_service.queue_material_derivation
+                ).parameters
+            ):
+                queue_kwargs["priority"] = priority
+        except (TypeError, ValueError):
+            pass
         result = await self.evidence_service.queue_material_derivation(
-            resolved, scope=scope, purpose=purpose, card_version=card_version
+            resolved, **queue_kwargs
         )
         if rejected:
             result["skipped"] = int(result.get("skipped", 0)) + rejected
@@ -1400,12 +1474,12 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
         loop = asyncio.get_running_loop()
         call_started = loop.time()
         budget_raw = self.config_manager.get(
-            "recall_engine.narrative_total_timeout_seconds", 6.0
+            "recall_engine.narrative_total_timeout_seconds", 4.5
         )
         try:
             request_budget = max(0.1, min(float(budget_raw), 7.0))
         except (TypeError, ValueError):
-            request_budget = 6.0
+            request_budget = 4.5
         deadline = call_started + request_budget
         finalize_reserve = min(1.0, max(0.02, request_budget * 0.15))
         finalize_deadline = deadline - finalize_reserve
@@ -1413,6 +1487,9 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
         retrieval_deadline = finalize_deadline - candidate_reserve
         route_failures: dict[str, str] = {}
         route_elapsed_ms: dict[str, int] = {}
+        narrative_phases: dict[str, float] = {}
+        rewrite_state = "skipped"
+        narrative_logged = False
         runtime = getattr(self, "_recall_runtime", None)
         if runtime is None:
             runtime = BoundedRecallTaskPool(
@@ -1420,10 +1497,29 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
             )
             self._recall_runtime = runtime
 
+        def emit_narrative_log(
+            outcome: str, item_count: int = 0, fast_path: bool = False
+        ) -> None:
+            nonlocal narrative_logged
+            if narrative_logged:
+                return
+            narrative_logged = True
+            elapsed_ms = round((loop.time() - call_started) * 1000, 1)
+            logger.info(
+                "[LMRecall] narrative outcome=%s elapsed_ms=%.1f items=%d fast_path=%s rewrite=%s phases=%s",
+                outcome,
+                elapsed_ms,
+                item_count,
+                fast_path,
+                rewrite_state,
+                narrative_phases,
+            )
+
         def empty_reply(reason: str, status: str, available: bool = False) -> dict:
             view = EvidenceViewService._empty_view(reason, purpose, card_version)
             view["available"] = available
             view["evidence_status"] = status
+            emit_narrative_log(status, item_count=0, fast_path=False)
             return {
                 "schema_version": 1,
                 "items": [],
@@ -1523,7 +1619,7 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
             min(
                 float(
                     self.config_manager.get(
-                        "recall_engine.narrative_hybrid_timeout_seconds", 0.75
+                        "recall_engine.narrative_hybrid_timeout_seconds", 3.2
                     )
                 ),
                 10.0,
@@ -1619,7 +1715,85 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
 
         local = getattr(engine, "search_narrative_history", None)
         semantic = getattr(engine, "search_narrative_semantic", None)
-        remote_routes = ("semantic_legacy", "semantic_managed")
+        is_group_scope = classify_umo(scope.get("umo")) == "group"
+
+        def _is_private_record(metadata: Any) -> bool:
+            if not isinstance(metadata, dict):
+                return False
+            if metadata.get("memory_visibility") == "private":
+                return True
+            if metadata.get("interaction_type") == "private_chat":
+                return True
+            origin_val = source_origin(metadata)
+            return classify_umo(origin_val) == "private"
+
+        def _cross_group_persona_allowed(metadata: Any) -> bool:
+            if not isinstance(metadata, dict):
+                return False
+            if _is_private_record(metadata):
+                return False
+            persona_val = str(metadata.get("persona_id") or "").strip()
+            if not persona_val or persona_val in {"default", "[%None]", "None"}:
+                return False
+            allowed_persona_set = {
+                str(p).strip()
+                for p in (
+                    *personas,
+                    scope.get("persona_id", ""),
+                    scope.get("instance_id", ""),
+                )
+                if str(p or "").strip()
+            }
+            return persona_val in allowed_persona_set
+
+        peer_targets: list[tuple[str, str]] = []
+        peer_managed_to_umo: dict[str, str] = {}
+        if is_group_scope and loop.time() < retrieval_deadline:
+            verify_outcome = await run_route(
+                lambda: resolve_verified_shared_group_sources_for_scope(
+                    self.config_manager,
+                    scope,
+                    manager,
+                    context=getattr(self, "context", None),
+                ),
+                budget=min(0.25, max(0.0, retrieval_deadline - loop.time())),
+                route="cross_group_verify",
+                origin=scope["umo"],
+                cache_result=False,
+            )
+            verified_groups = (
+                verify_outcome.get("value")
+                if verify_outcome.get("state") == "completed"
+                and isinstance(verify_outcome.get("value"), tuple)
+                else ()
+            )
+            candidate_peers = resolve_cross_group_peer_sources(
+                self.config_manager,
+                current_umo=scope["umo"],
+                platform=scope.get("platform"),
+                persona_id=scope.get("persona_id"),
+                verified_group_sessions=verified_groups,
+                context=getattr(self, "context", None),
+                extra_persona_ids=(scope.get("instance_id", ""), *personas),
+            )
+            for peer_umo in candidate_peers[:8]:
+                peer_scope = {
+                    "platform": scope["platform"],
+                    "umo": peer_umo,
+                    "persona_id": scope["persona_id"],
+                    "instance_id": scope["instance_id"],
+                }
+                try:
+                    peer_allowed = await self._narrative_scope_allowed(peer_scope)
+                except Exception:
+                    peer_allowed = False
+                if not peer_allowed:
+                    continue
+                peer_managed = scope_key(peer_scope)
+                peer_targets.append((peer_umo, peer_managed))
+                peer_managed_to_umo[peer_managed] = peer_umo
+
+        max_cross_group_results = max(1, top_k // 2) if peer_targets else None
         semantic_deadline = min(retrieval_deadline, loop.time() + semantic_budget)
         local_waiters = [
             asyncio.create_task(
@@ -1661,6 +1835,30 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                 )
             ),
         ]
+        peer_origin_to_umo: dict[str, str] = {}
+        for peer_umo, peer_managed in peer_targets:
+            peer_origin_to_umo[peer_umo] = peer_umo
+            peer_origin_to_umo[peer_managed] = peer_umo
+        all_cross_origins: tuple[str, ...] = tuple(peer_origin_to_umo.keys())
+
+        cross_group_local_waiters: list[asyncio.Task] = []
+        if all_cross_origins:
+            cross_group_local_waiters.append(
+                asyncio.create_task(
+                    safe(
+                        local,
+                        query,
+                        top_k,
+                        all_cross_origins,
+                        personas,
+                        budget=min(
+                            local_budget, max(0.0, retrieval_deadline - loop.time())
+                        ),
+                        route="cross_group_history",
+                        origin=peer_targets[0][0],
+                    )
+                )
+            )
         ready_waiter = asyncio.create_task(
             run_route(
                 lambda: self._ready_narrative_baseline(
@@ -1675,64 +1873,485 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
         )
         semantic_waiters = []
         semantic_contexts = []
-        if semantic_budget and str(query).strip():
+        semantic_route_specs: list[tuple[str, str, bool, str]] = []
+        semantic_scope_timings: list[dict[str, float]] = []
+        rewrite_task: asyncio.Task | None = None
+        local_started = loop.time()
+        consolidate_semantic_rerank = False
+        effective_semantic_query = str(query or "").strip()
+        effective_temporal_intent: str | None = None
+        effective_time_hint_days: int | None = None
+        embedding_cache = None
+        semantic_slots = None
+        semantic_params: set[str] = set()
+        if semantic_budget and effective_semantic_query:
             semantic_deadline = min(retrieval_deadline, loop.time() + semantic_budget)
+            from .core.retrieval.query_rewriter import (
+                QueryRewriter,
+                detect_temporal_intent,
+                should_rewrite_query,
+            )
             from .core.retrieval.vector_search import QueryEmbeddingCache
 
             embedding_cache = QueryEmbeddingCache(semantic_deadline)
             semantic_slots = asyncio.Semaphore(4)
             try:
-                accepts_context = (
-                    callable(semantic)
-                    and "execution_context" in inspect.signature(semantic).parameters
-                )
+                if callable(semantic):
+                    semantic_params = set(inspect.signature(semantic).parameters)
             except (TypeError, ValueError):
-                accepts_context = False
-            for index, origin in enumerate((scope["umo"], managed_origin)):
-                search_context = BoundedRecallSearchContext(
-                    runtime,
-                    RecallDeadline(loop.time(), semantic_deadline, 0.0),
-                    scope=scope,
-                    query=query,
-                    purpose=purpose,
-                    card_version=card_version,
-                    correction_revision=correction_revision,
-                    persona_ids=personas,
-                    origin=origin,
-                    _parallel=semantic_slots,
-                    hard_deadline=True,
-                    embedding_cache=embedding_cache,
-                )
-                semantic_contexts.append(search_context)
-
-                async def search(
-                    q, count, source_origin, role_ids, context=search_context
-                ):
-                    if accepts_context:
-                        return await semantic(
-                            q, count, source_origin, role_ids, execution_context=context
-                        )
-                    return await semantic(q, count, source_origin, role_ids)
-
-                semantic_waiters.append(
-                    asyncio.create_task(
-                        safe(
-                            search,
-                            query,
-                            top_k,
-                            origin,
-                            personas,
-                            budget=max(0.0, semantic_deadline - loop.time()),
-                            route=remote_routes[index],
-                            origin=origin,
-                            cache_result=True,
+                semantic_params = set()
+            accepts_context = "execution_context" in semantic_params
+            accepts_skip_rerank = "skip_rerank" in semantic_params
+            dual_ret = getattr(engine, "dual_route_retriever", None)
+            hybrid_ret = getattr(engine, "hybrid_retriever", None)
+            if (
+                accepts_skip_rerank
+                and dual_ret is not None
+                and callable(getattr(dual_ret, "rerank_merged_candidates", None))
+            ):
+                can_post = getattr(dual_ret, "_can_post_fusion_rerank", None)
+                consolidate_semantic_rerank = (
+                    bool(can_post(False))
+                    if callable(can_post)
+                    else bool(
+                        getattr(
+                            getattr(dual_ret, "document_retriever", None),
+                            "rerank_enabled",
+                            False,
                         )
                     )
                 )
-        try:
-            historical, managed, evidence, ready_outcome = await asyncio.gather(
-                *local_waiters, ready_waiter
+            elif (
+                accepts_skip_rerank
+                and hybrid_ret is not None
+                and callable(getattr(hybrid_ret, "score_rerank_candidates", None))
+            ):
+                consolidate_semantic_rerank = bool(
+                    getattr(hybrid_ret, "rerank_enabled", False)
+                    and getattr(hybrid_ret, "rerank_provider_resolver", None)
+                    is not None
+                )
+
+            # Conditional fast-LLM query rewrite for raw conversational narrative queries
+            # (skip structured JSON wake/poke payloads and explicit history_quote).
+            rewriter = getattr(
+                getattr(self, "event_handler", None),
+                "memory_recall",
+                None,
             )
+            rewriter = getattr(rewriter, "query_rewriter", None)
+            if rewriter is None:
+                rewriter = getattr(
+                    getattr(self.initializer, "memory_recall", None),
+                    "query_rewriter",
+                    None,
+                )
+            if rewriter is None:
+                rewriter = getattr(self, "_narrative_query_rewriter", None)
+                if rewriter is None:
+                    rewriter = QueryRewriter(
+                        context=self.context, config_manager=self.config_manager
+                    )
+                    self._narrative_query_rewriter = rewriter
+
+            recent_msgs: list[Any] = []
+            is_json_payload = effective_semantic_query.lstrip().startswith("{")
+            if purpose != "history_quote" and not is_json_payload:
+                heuristic_temporal, heuristic_days = detect_temporal_intent(
+                    effective_semantic_query
+                )
+                effective_temporal_intent = heuristic_temporal
+                effective_time_hint_days = heuristic_days
+            if (
+                purpose != "history_quote"
+                and not is_json_payload
+                and getattr(rewriter, "enabled", False)
+            ):
+                get_messages = getattr(manager, "get_messages", None)
+                if callable(get_messages):
+                    read_budget = min(0.10, max(0.0, semantic_deadline - loop.time()))
+                    if read_budget > 0.01:
+                        try:
+                            fetched = await asyncio.wait_for(
+                                get_messages(
+                                    session_id=scope["umo"],
+                                    limit=7,
+                                    use_cache=True,
+                                ),
+                                timeout=read_budget,
+                            )
+                            if isinstance(fetched, list):
+                                cleaned_msgs = list(fetched)
+                                if cleaned_msgs:
+                                    tail = cleaned_msgs[-1]
+                                    tail_text = (
+                                        tail.get("content")
+                                        if isinstance(tail, dict)
+                                        else getattr(tail, "content", "")
+                                    )
+                                    if (
+                                        str(tail_text or "").strip()
+                                        == effective_semantic_query
+                                    ):
+                                        cleaned_msgs = cleaned_msgs[:-1]
+                                recent_msgs = cleaned_msgs[-6:]
+                        except Exception:
+                            recent_msgs = []
+                should_trigger, _rw_reason, heuristic_temporal, heuristic_days = (
+                    should_rewrite_query(
+                        effective_semantic_query, recent_messages=recent_msgs
+                    )
+                )
+                effective_temporal_intent = heuristic_temporal
+                effective_time_hint_days = heuristic_days
+                if should_trigger:
+                    rw_budget = min(
+                        float(getattr(rewriter, "timeout_seconds", 1.3)),
+                        max(0.05, semantic_deadline - loop.time()),
+                    )
+                    rewrite_task = asyncio.create_task(
+                        rewriter.rewrite(
+                            effective_semantic_query,
+                            recent_messages=recent_msgs,
+                            timeout_seconds=rw_budget,
+                        )
+                    )
+                else:
+                    narrative_phases["rewrite"] = 0.0
+            else:
+                narrative_phases["rewrite"] = 0.0
+
+            async def _prewarm_narrative_embeddings(queries: list[str]) -> None:
+                if embedding_cache is None or not queries:
+                    return
+                deduped = list(
+                    dict.fromkeys(
+                        str(q).strip() for q in queries if str(q or "").strip()
+                    )
+                )
+                if not deduped:
+                    return
+                faiss_db = getattr(engine, "faiss_db", None)
+                emb_provider = getattr(faiss_db, "embedding_provider", None)
+                if emb_provider is None:
+                    return
+                remaining_emb = max(0.0, semantic_deadline - loop.time())
+                if remaining_emb <= 0.02:
+                    return
+                emb_started = loop.time()
+                try:
+                    await asyncio.wait_for(
+                        embedding_cache.get_embeddings_batch(emb_provider, deduped),
+                        timeout=remaining_emb,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                narrative_phases["embed"] = round(
+                    narrative_phases.get("embed", 0.0)
+                    + (loop.time() - emb_started) * 1000,
+                    1,
+                )
+
+            dual_ret_search = getattr(dual_ret, "search", None)
+            dual_supports_multi_scope = False
+            if callable(dual_ret_search):
+                try:
+                    _dual_search_params = set(
+                        inspect.signature(dual_ret_search).parameters
+                    )
+                    dual_supports_multi_scope = (
+                        "session_ids" in _dual_search_params
+                        and "source_session_ids" in _dual_search_params
+                    )
+                except (TypeError, ValueError):
+                    dual_supports_multi_scope = False
+
+            def _launch_semantic_scopes(
+                search_q: str,
+                *,
+                sub_queries: tuple[str, ...] = (),
+                temporal_intent: str | None = None,
+                time_hint_days: int | None = None,
+                route_tag: str = "raw",
+            ) -> tuple[
+                list[asyncio.Task],
+                list[BoundedRecallSearchContext],
+                list[tuple[str, str, bool, str]],
+                list[dict[str, float]],
+            ]:
+                # Keep same-group legacy + managed scopes, and collapse all peer
+                # cross-group origins (UMOs + managed keys) into ONE batched search
+                # whenever DualRouteRetriever supports multi-scope session_ids.
+                specs: list[tuple[str, str, bool, str]] = [
+                    (scope["umo"], "semantic_legacy", False, scope["umo"]),
+                    (managed_origin, "semantic_managed", False, scope["umo"]),
+                ]
+                use_batched_cross = bool(
+                    all_cross_origins and dual_supports_multi_scope
+                )
+                if use_batched_cross:
+                    specs.append(
+                        (
+                            peer_targets[0][0],
+                            "cross_group_semantic_batched",
+                            True,
+                            "",
+                        )
+                    )
+                else:
+                    for idx, (peer_umo, peer_managed) in enumerate(peer_targets):
+                        specs.append(
+                            (
+                                peer_umo,
+                                f"cross_group_semantic_legacy_{idx}",
+                                True,
+                                peer_umo,
+                            )
+                        )
+                        specs.append(
+                            (
+                                peer_managed,
+                                f"cross_group_semantic_managed_{idx}",
+                                True,
+                                peer_umo,
+                            )
+                        )
+                waiters_out: list[asyncio.Task] = []
+                contexts_out: list[BoundedRecallSearchContext] = []
+                timings_out: list[dict[str, float]] = []
+                for origin, route_name, is_cross, peer_umo_tag in specs:
+                    scope_timings: dict[str, float] = {}
+                    timings_out.append(scope_timings)
+                    search_context = BoundedRecallSearchContext(
+                        runtime,
+                        RecallDeadline(loop.time(), semantic_deadline, 0.0),
+                        scope=scope,
+                        query=search_q,
+                        purpose=purpose,
+                        card_version=card_version,
+                        correction_revision=correction_revision,
+                        persona_ids=personas,
+                        origin=origin,
+                        _parallel=semantic_slots,
+                        hard_deadline=True,
+                        embedding_cache=embedding_cache,
+                    )
+                    contexts_out.append(search_context)
+
+                    if is_cross and peer_umo_tag == "" and use_batched_cross:
+
+                        async def search_batched_cross(
+                            q,
+                            count,
+                            origins_tuple,
+                            role_ids,
+                            context=search_context,
+                            sub_q=sub_queries,
+                            t_intent=temporal_intent,
+                            t_days=time_hint_days,
+                            p_timings=scope_timings,
+                        ):
+                            outer_k = max(count * 4, 20)
+                            retrieval_ctx = context
+                            if context is not None and hasattr(
+                                context, "with_deadline"
+                            ):
+                                reserve = min(0.35, context.budget.remaining() * 0.2)
+                                retrieval_ctx = context.with_deadline(
+                                    context.budget.deadline - reserve
+                                )
+                            call_kw: dict[str, Any] = {
+                                "session_ids": origins_tuple,
+                                "source_session_ids": origins_tuple,
+                                "execution_context": retrieval_ctx,
+                                "skip_rerank": bool(consolidate_semantic_rerank),
+                                "phase_timings": p_timings,
+                            }
+                            if sub_q:
+                                call_kw["sub_queries"] = sub_q
+                            if t_intent is not None:
+                                call_kw["temporal_intent"] = t_intent
+                            if t_days is not None:
+                                call_kw["time_hint_days"] = t_days
+                            raw_rows = await dual_ret.search(
+                                q, outer_k, None, None, **call_kw
+                            )
+                            filtered = []
+                            for row in raw_rows or []:
+                                meta = getattr(row, "metadata", None)
+                                if not isinstance(meta, dict):
+                                    continue
+                                if not _cross_group_persona_allowed(meta):
+                                    continue
+                                row_orig = str(source_origin(meta) or "")
+                                if row_orig not in peer_origin_to_umo:
+                                    continue
+                                filtered.append(row)
+                            policy_filter = getattr(
+                                engine, "_filter_by_retrieval_policy", None
+                            )
+                            if callable(policy_filter):
+                                filtered = policy_filter(filtered)
+                            return_limit = (
+                                min(outer_k, max(count * 2, 10))
+                                if consolidate_semantic_rerank
+                                else count
+                            )
+                            apply_atom = getattr(engine, "_apply_atom_policy", None)
+                            if callable(apply_atom) and filtered:
+                                ap_started = loop.time()
+                                if context is not None and hasattr(context, "run"):
+                                    outcome = await context.run(
+                                        "semantic_atom_policy",
+                                        apply_atom,
+                                        filtered,
+                                        discriminator={
+                                            "document_ids": [
+                                                getattr(row, "doc_id", 0)
+                                                for row in filtered
+                                            ]
+                                        },
+                                    )
+                                    filtered = (
+                                        (outcome.get("value") or [])[:return_limit]
+                                        if outcome.get("state") == "completed"
+                                        else []
+                                    )
+                                else:
+                                    filtered = (await apply_atom(filtered))[
+                                        :return_limit
+                                    ]
+                                p_timings["atom_policy"] = round(
+                                    p_timings.get("atom_policy", 0.0)
+                                    + (loop.time() - ap_started) * 1000,
+                                    1,
+                                )
+                            else:
+                                filtered = filtered[:return_limit]
+                            return filtered
+
+                        waiters_out.append(
+                            asyncio.create_task(
+                                safe(
+                                    search_batched_cross,
+                                    search_q,
+                                    top_k,
+                                    all_cross_origins,
+                                    personas,
+                                    budget=max(0.0, semantic_deadline - loop.time()),
+                                    route=route_name,
+                                    origin="|".join(all_cross_origins),
+                                    discriminator=(
+                                        "unified"
+                                        if consolidate_semantic_rerank
+                                        else "direct",
+                                        route_tag,
+                                    ),
+                                    cache_result=True,
+                                )
+                            )
+                        )
+                        continue
+
+                    async def search(
+                        q,
+                        count,
+                        source_origin_arg,
+                        role_ids,
+                        context=search_context,
+                        sub_q=sub_queries,
+                        t_intent=temporal_intent,
+                        t_days=time_hint_days,
+                        p_timings=scope_timings,
+                    ):
+                        kw: dict[str, Any] = {}
+                        if accepts_context:
+                            kw["execution_context"] = context
+                        if consolidate_semantic_rerank:
+                            kw["skip_rerank"] = True
+                        if sub_q and "sub_queries" in semantic_params:
+                            kw["sub_queries"] = sub_q
+                        if (
+                            t_intent is not None
+                            and "temporal_intent" in semantic_params
+                        ):
+                            kw["temporal_intent"] = t_intent
+                        if t_days is not None and "time_hint_days" in semantic_params:
+                            kw["time_hint_days"] = t_days
+                        if p_timings is not None and "phase_timings" in semantic_params:
+                            kw["phase_timings"] = p_timings
+                        return await semantic(
+                            q, count, source_origin_arg, role_ids, **kw
+                        )
+
+                    waiters_out.append(
+                        asyncio.create_task(
+                            safe(
+                                search,
+                                search_q,
+                                top_k,
+                                origin,
+                                personas,
+                                budget=max(0.0, semantic_deadline - loop.time()),
+                                route=route_name,
+                                origin=origin,
+                                discriminator=(
+                                    "unified"
+                                    if consolidate_semantic_rerank
+                                    else "direct",
+                                    route_tag,
+                                ),
+                                cache_result=True,
+                            )
+                        )
+                    )
+                return waiters_out, contexts_out, specs, timings_out
+
+            # Prewarm QueryEmbeddingCache ONCE before fanning out legacy, managed,
+            # and allowlisted cross-group scopes to avoid duplicate embedding HTTP calls.
+            await _prewarm_narrative_embeddings([effective_semantic_query])
+            (
+                semantic_waiters,
+                semantic_contexts,
+                semantic_route_specs,
+                semantic_scope_timings,
+            ) = _launch_semantic_scopes(
+                effective_semantic_query,
+                temporal_intent=effective_temporal_intent,
+                time_hint_days=effective_time_hint_days,
+                route_tag="raw",
+            )
+        cross_group_candidates: list[Any] = []
+        try:
+            gathered_local = await asyncio.gather(
+                *local_waiters, *cross_group_local_waiters, ready_waiter
+            )
+            historical = gathered_local[0]
+            managed = gathered_local[1]
+            evidence = gathered_local[2]
+            cross_local_batches = gathered_local[3:-1]
+            ready_outcome = gathered_local[-1]
+            for rows in cross_local_batches:
+                for row in rows:
+                    meta = getattr(row, "metadata", None)
+                    meta = dict(meta) if isinstance(meta, dict) else {}
+                    if not _cross_group_persona_allowed(meta):
+                        continue
+                    row_origin = source_origin(meta)
+                    peer_umo = peer_origin_to_umo.get(str(row_origin or ""))
+                    if not peer_umo:
+                        continue
+                    meta["is_cross_group"] = True
+                    meta["source_umo"] = peer_umo
+                    try:
+                        tagged = replace(row, metadata=meta)
+                    except TypeError:
+                        row.metadata = meta
+                        tagged = row
+                    cross_group_candidates.append(tagged)
+            narrative_phases["local"] = round((loop.time() - local_started) * 1000, 1)
             ready_baseline = (
                 ready_outcome.get("value")
                 if ready_outcome.get("state") == "completed"
@@ -1749,11 +2368,79 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
             if local_reply_fast_path:
                 # The common ready-view path rechecks scope, permissions and revision
                 # after the waiters have drained and before publishing the local result.
-                historical, managed, evidence = [], [], []
-            elif semantic_waiters:
-                semantic_values = await asyncio.gather(*semantic_waiters)
-                for index, context in enumerate(semantic_contexts):
-                    prefix = remote_routes[index] + "_"
+                historical, managed, evidence, cross_group_candidates = [], [], [], []
+            elif semantic_waiters or rewrite_task is not None:
+                if rewrite_task is not None:
+                    try:
+                        rewrite_res = await rewrite_task
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        rewrite_res = None
+                    if rewrite_res is not None:
+                        narrative_phases["rewrite"] = round(
+                            float(rewrite_res.elapsed_ms), 1
+                        )
+                        rewritten_changed = rewrite_res.rewritten and (
+                            rewrite_res.standalone_query.strip()
+                            != effective_semantic_query
+                            or bool(rewrite_res.sub_queries)
+                        )
+                        if rewritten_changed and loop.time() < semantic_deadline:
+                            rewrite_state = "rewritten"
+                            for waiter in semantic_waiters:
+                                if not waiter.done():
+                                    waiter.cancel()
+                            if semantic_waiters:
+                                await asyncio.gather(
+                                    *semantic_waiters, return_exceptions=True
+                                )
+                            effective_semantic_query = (
+                                rewrite_res.standalone_query.strip()
+                            )
+                            effective_temporal_intent = rewrite_res.temporal_intent
+                            effective_time_hint_days = rewrite_res.time_hint_days
+                            all_rewritten_q = [
+                                effective_semantic_query,
+                                *rewrite_res.sub_queries,
+                            ]
+                            await _prewarm_narrative_embeddings(all_rewritten_q)
+                            (
+                                semantic_waiters,
+                                semantic_contexts,
+                                semantic_route_specs,
+                                semantic_scope_timings,
+                            ) = _launch_semantic_scopes(
+                                effective_semantic_query,
+                                sub_queries=tuple(rewrite_res.sub_queries),
+                                temporal_intent=effective_temporal_intent,
+                                time_hint_days=effective_time_hint_days,
+                                route_tag="rewritten",
+                            )
+                        else:
+                            rewrite_state = rewrite_res.fallback_reason or "unchanged"
+                semantic_values = (
+                    await asyncio.gather(*semantic_waiters) if semantic_waiters else []
+                )
+                for p_key in (
+                    "doc_route",
+                    "atom_route",
+                    "graph_route",
+                    "atom_policy",
+                    "rerank",
+                ):
+                    key_vals = [
+                        float(st[p_key])
+                        for st in semantic_scope_timings
+                        if isinstance(st, dict) and p_key in st
+                    ]
+                    if key_vals:
+                        narrative_phases[p_key] = round(
+                            narrative_phases.get(p_key, 0.0) + max(key_vals),
+                            1,
+                        )
+                for spec, context in zip(semantic_route_specs, semantic_contexts):
+                    prefix = spec[1] + "_"
                     route_elapsed_ms.update(
                         {
                             prefix + key: value
@@ -1766,46 +2453,341 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                             for key, value in context.route_failures.items()
                         }
                     )
-                for index, baseline in enumerate((historical, managed)):
-                    enriched = (
-                        semantic_values[index] if index < len(semantic_values) else []
-                    )
-                    baseline_origins = (
-                        (scope["umo"],) if index == 0 else (managed_origin,)
-                    )
-                    revalidated = await self._revalidate_narrative_candidates(
-                        [*enriched, *baseline],
-                        baseline_origins,
+
+                legacy_rows = semantic_values[0] if len(semantic_values) > 0 else []
+                managed_rows = semantic_values[1] if len(semantic_values) > 1 else []
+                cross_semantic_rows: list[Any] = []
+                for spec, rows in zip(semantic_route_specs[2:], semantic_values[2:]):
+                    fixed_peer_umo = spec[3]
+                    for row in rows:
+                        meta = getattr(row, "metadata", None)
+                        meta = dict(meta) if isinstance(meta, dict) else {}
+                        if not _cross_group_persona_allowed(meta):
+                            continue
+                        if fixed_peer_umo:
+                            resolved_peer_umo = fixed_peer_umo
+                        else:
+                            row_orig = str(source_origin(meta) or "")
+                            resolved_peer_umo = peer_origin_to_umo.get(row_orig, "")
+                            if not resolved_peer_umo:
+                                continue
+                        meta["is_cross_group"] = True
+                        meta["source_umo"] = resolved_peer_umo
+                        try:
+                            tagged = replace(row, metadata=meta)
+                        except TypeError:
+                            row.metadata = meta
+                            tagged = row
+                        cross_semantic_rows.append(tagged)
+
+                if is_group_scope:
+                    legacy_rows = [
+                        r
+                        for r in legacy_rows
+                        if not _is_private_record(getattr(r, "metadata", None))
+                    ]
+                    managed_rows = [
+                        r
+                        for r in managed_rows
+                        if not _is_private_record(getattr(r, "metadata", None))
+                    ]
+
+                def _tag_same_group_rows(rows: list[Any]) -> list[Any]:
+                    tagged_rows: list[Any] = []
+                    for row in rows:
+                        meta = getattr(row, "metadata", None)
+                        meta = dict(meta) if isinstance(meta, dict) else {}
+                        meta["is_cross_group"] = False
+                        try:
+                            tagged_rows.append(replace(row, metadata=meta))
+                        except TypeError:
+                            row.metadata = meta
+                            tagged_rows.append(row)
+                    return tagged_rows
+
+                legacy_rows = _tag_same_group_rows(legacy_rows)
+                managed_rows = _tag_same_group_rows(managed_rows)
+
+                if consolidate_semantic_rerank and (
+                    legacy_rows or managed_rows or cross_semantic_rows
+                ):
+                    legacy_ids = {r.doc_id for r in legacy_rows}
+                    managed_ids = {r.doc_id for r in managed_rows}
+                    same_group_ids = legacy_ids | managed_ids
+                    cross_ids = {
+                        r.doc_id
+                        for r in cross_semantic_rows
+                        if r.doc_id not in same_group_ids
+                    }
+                    merged_by_id: dict[int, Any] = {}
+                    for row in (*legacy_rows, *managed_rows):
+                        existing = merged_by_id.get(row.doc_id)
+                        if existing is None or (row.rrf_score, row.final_score) > (
+                            existing.rrf_score,
+                            existing.final_score,
+                        ):
+                            merged_by_id[row.doc_id] = row
+                    for row in cross_semantic_rows:
+                        if row.doc_id in same_group_ids:
+                            continue
+                        existing = merged_by_id.get(row.doc_id)
+                        if existing is None or (row.rrf_score, row.final_score) > (
+                            existing.rrf_score,
+                            existing.final_score,
+                        ):
+                            merged_by_id[row.doc_id] = row
+                    merged_pool = list(merged_by_id.values())
+                    if merged_pool:
+                        remaining_rerank = max(0.0, retrieval_deadline - loop.time())
+                        dual_ret = getattr(engine, "dual_route_retriever", None)
+                        hybrid_ret = getattr(engine, "hybrid_retriever", None)
+                        if (
+                            remaining_rerank > 0.05
+                            and dual_ret is not None
+                            and callable(
+                                getattr(dual_ret, "rerank_merged_candidates", None)
+                            )
+                        ):
+                            unified_diag: dict[str, Any] = {}
+                            rr_kw: dict[str, Any] = {
+                                "diagnostics": unified_diag,
+                                "current_session_id": scope["umo"],
+                                "temporal_intent": effective_temporal_intent,
+                                "time_hint_days": effective_time_hint_days,
+                                "phase_timings": narrative_phases,
+                                "timeout_seconds": min(
+                                    float(
+                                        getattr(
+                                            getattr(
+                                                dual_ret, "document_retriever", None
+                                            ),
+                                            "rerank_timeout_seconds",
+                                            2.5,
+                                        )
+                                    ),
+                                    remaining_rerank,
+                                ),
+                            }
+                            if max_cross_group_results is not None:
+                                try:
+                                    if (
+                                        "max_cross_group_results"
+                                        in inspect.signature(
+                                            dual_ret.rerank_merged_candidates
+                                        ).parameters
+                                    ):
+                                        rr_kw["max_cross_group_results"] = (
+                                            max_cross_group_results
+                                        )
+                                except (TypeError, ValueError):
+                                    pass
+                            reranked_all = await dual_ret.rerank_merged_candidates(
+                                effective_semantic_query,
+                                merged_pool,
+                                top_k,
+                                **rr_kw,
+                            )
+                            legacy_rows = [
+                                r for r in reranked_all if r.doc_id in legacy_ids
+                            ][:top_k]
+                            managed_rows = [
+                                r for r in reranked_all if r.doc_id in managed_ids
+                            ][:top_k]
+                            cross_semantic_rows = [
+                                r for r in reranked_all if r.doc_id in cross_ids
+                            ][: (max_cross_group_results or top_k)]
+                        elif (
+                            remaining_rerank > 0.05
+                            and hybrid_ret is not None
+                            and callable(
+                                getattr(hybrid_ret, "score_rerank_candidates", None)
+                            )
+                        ):
+                            rr_started = loop.time()
+                            merged_pool.sort(
+                                key=lambda r: (r.rrf_score, r.final_score, -r.doc_id),
+                                reverse=True,
+                            )
+                            pool_sz = max(
+                                top_k,
+                                min(
+                                    hybrid_ret.effective_rerank_candidates(),
+                                    len(merged_pool),
+                                ),
+                            )
+                            (
+                                reranked_all,
+                                rr_meta,
+                            ) = await hybrid_ret.score_rerank_candidates(
+                                effective_semantic_query,
+                                merged_pool[:pool_sz],
+                                pool_sz,
+                                compact=True,
+                                apply_threshold=True,
+                                confidence_target_k=top_k,
+                                timeout_seconds=min(
+                                    float(
+                                        getattr(
+                                            hybrid_ret,
+                                            "rerank_timeout_seconds",
+                                            2.5,
+                                        )
+                                    ),
+                                    remaining_rerank,
+                                ),
+                            )
+                            narrative_phases["rerank"] = round(
+                                narrative_phases.get("rerank", 0.0)
+                                + (loop.time() - rr_started) * 1000,
+                                1,
+                            )
+                            if rr_meta.get("reranked"):
+                                eff_k = min(
+                                    top_k, int(rr_meta.get("effective_k", top_k))
+                                )
+                                if eff_k > 0:
+                                    if max_cross_group_results is not None:
+                                        winners = []
+                                        cross_used = 0
+                                        for row in reranked_all:
+                                            if len(winners) >= eff_k:
+                                                break
+                                            if row.doc_id in cross_ids:
+                                                if (
+                                                    cross_used
+                                                    >= max_cross_group_results
+                                                ):
+                                                    continue
+                                                cross_used += 1
+                                            winners.append(row)
+                                    else:
+                                        winners = reranked_all[:eff_k]
+                                else:
+                                    winners = []
+                                legacy_rows = [
+                                    r for r in winners if r.doc_id in legacy_ids
+                                ][:top_k]
+                                managed_rows = [
+                                    r for r in winners if r.doc_id in managed_ids
+                                ][:top_k]
+                                cross_semantic_rows = [
+                                    r for r in winners if r.doc_id in cross_ids
+                                ][: (max_cross_group_results or top_k)]
+
+                reval_tasks = [
+                    self._revalidate_narrative_candidates(
+                        [*legacy_rows, *historical],
+                        (scope["umo"],),
                         personas,
                         run_route,
+                    ),
+                    self._revalidate_narrative_candidates(
+                        [*managed_rows, *managed],
+                        (managed_origin,),
+                        personas,
+                        run_route,
+                    ),
+                ]
+                if peer_targets:
+                    reval_tasks.append(
+                        self._revalidate_narrative_candidates(
+                            [*cross_semantic_rows, *cross_group_candidates],
+                            all_cross_origins,
+                            personas,
+                            run_route,
+                        )
                     )
-                    baseline[:] = revalidated[:top_k]
+                reval_results = await asyncio.gather(*reval_tasks)
+                hist_reval = reval_results[0]
+                mgmt_reval = reval_results[1]
+                if is_group_scope:
+                    hist_reval = [
+                        r
+                        for r in hist_reval
+                        if not _is_private_record(getattr(r, "metadata", None))
+                    ]
+                    mgmt_reval = [
+                        r
+                        for r in mgmt_reval
+                        if not _is_private_record(getattr(r, "metadata", None))
+                    ]
+                historical[:] = hist_reval[:top_k]
+                managed[:] = mgmt_reval[:top_k]
+                if len(reval_results) > 2:
+                    cross_group_candidates = [
+                        r
+                        for r in reval_results[2]
+                        if _cross_group_persona_allowed(getattr(r, "metadata", None))
+                    ][: (max_cross_group_results or top_k)]
             else:
-                historical, managed = await asyncio.gather(
+                reval_tasks = [
                     self._revalidate_narrative_candidates(
                         historical, (scope["umo"],), personas, run_route
                     ),
                     self._revalidate_narrative_candidates(
                         managed, (managed_origin,), personas, run_route
                     ),
-                )
+                ]
+                if peer_targets and cross_group_candidates:
+                    peer_allowed_origins = tuple(
+                        origin for pair in peer_targets for origin in pair
+                    )
+                    reval_tasks.append(
+                        self._revalidate_narrative_candidates(
+                            cross_group_candidates,
+                            peer_allowed_origins,
+                            personas,
+                            run_route,
+                        )
+                    )
+                reval_results = await asyncio.gather(*reval_tasks)
+                historical = reval_results[0]
+                managed = reval_results[1]
+                if is_group_scope:
+                    historical = [
+                        r
+                        for r in historical
+                        if not _is_private_record(getattr(r, "metadata", None))
+                    ]
+                    managed = [
+                        r
+                        for r in managed
+                        if not _is_private_record(getattr(r, "metadata", None))
+                    ]
+                if len(reval_results) > 2:
+                    cross_group_candidates = [
+                        r
+                        for r in reval_results[2]
+                        if _cross_group_persona_allowed(getattr(r, "metadata", None))
+                    ][: (max_cross_group_results or top_k)]
         finally:
             # These are only bounded waiters. The owned pool keeps any late
             # provider/search task and never lets it mutate this request view.
-            for waiter in [*local_waiters, ready_waiter, *semantic_waiters]:
+            all_waiters = [
+                *local_waiters,
+                *cross_group_local_waiters,
+                ready_waiter,
+                *semantic_waiters,
+            ]
+            if rewrite_task is not None:
+                all_waiters.append(rewrite_task)
+            for waiter in all_waiters:
                 if not waiter.done():
                     waiter.cancel()
-            pending_waiters = [
-                waiter
-                for waiter in [*local_waiters, ready_waiter, *semantic_waiters]
-                if not waiter.done()
-            ]
+            pending_waiters = [waiter for waiter in all_waiters if not waiter.done()]
             if pending_waiters:
                 await asyncio.gather(*pending_waiters, return_exceptions=True)
         items = []
+        seen_item_ids: set[str] = set()
         for rows, legacy in ((historical, True), (managed, False)):
             for memory in rows:
                 metadata = getattr(memory, "metadata", {}) or {}
+                if is_group_scope and _is_private_record(metadata):
+                    continue
+                doc_id_str = str(memory.doc_id)
+                if doc_id_str in seen_item_ids:
+                    continue
+                seen_item_ids.add(doc_id_str)
                 unknown_role = metadata.get("persona_id") in (
                     None,
                     "",
@@ -1820,7 +2802,7 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                 items.append(
                     {
                         "text": prefix + memory.content,
-                        "source_id": str(memory.doc_id),
+                        "source_id": doc_id_str,
                         "occurred_at": metadata.get("create_time"),
                         "scope": dict(scope),
                         "fact_kind": "subjective",
@@ -1832,14 +2814,58 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                         else "managed_summary",
                         "source_persona_id": metadata.get("persona_id"),
                         "source_umo": source_origin(metadata),
+                        "is_cross_group": False,
                         "evidence": metadata.get("narrative_provenance", []),
                         "_source_metadata": metadata,
                     }
                 )
+        cross_group_added = 0
+        cross_cap = (
+            max_cross_group_results if max_cross_group_results is not None else 0
+        )
+        for memory in cross_group_candidates:
+            if cross_group_added >= cross_cap:
+                break
+            metadata = getattr(memory, "metadata", {}) or {}
+            if not _cross_group_persona_allowed(metadata):
+                continue
+            doc_id_str = str(memory.doc_id)
+            if doc_id_str in seen_item_ids:
+                continue
+            seen_item_ids.add(doc_id_str)
+            raw_origin = str(source_origin(metadata) or "").strip()
+            resolved_peer_umo = peer_managed_to_umo.get(
+                raw_origin,
+                str(metadata.get("source_umo") or raw_origin),
+            )
+            if not resolved_peer_umo or classify_umo(resolved_peer_umo) != "group":
+                continue
+            content_text = str(memory.content or "")
+            if not content_text.startswith(CROSS_GROUP_MEMORY_PREFIX):
+                content_text = CROSS_GROUP_MEMORY_PREFIX + content_text
+            items.append(
+                {
+                    "text": content_text,
+                    "source_id": doc_id_str,
+                    "occurred_at": metadata.get("create_time"),
+                    "scope": dict(scope),
+                    "fact_kind": "subjective",
+                    "unknown": True,
+                    "provenance_kind": "cross_group_historical",
+                    "source_persona_id": metadata.get("persona_id"),
+                    "source_umo": resolved_peer_umo,
+                    "source_group_label": resolved_peer_umo.rsplit(":", 1)[-1],
+                    "is_cross_group": True,
+                    "evidence": metadata.get("narrative_provenance", []),
+                    "_source_metadata": metadata,
+                }
+            )
+            cross_group_added += 1
         routes = {
             "historical": len(historical),
             "managed": len(managed),
             "evidence": len(evidence),
+            "cross_group": cross_group_added,
         }
         if purpose == "history_quote":
             # Explicit history query is the only route that returns legacy summary text.
@@ -1848,9 +2874,15 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
             )
             view["available"] = True
             view["evidence_status"] = "empty"
+            out_items = [*items, *evidence][: top_k * 2]
+            emit_narrative_log(
+                "history_quote",
+                item_count=len(out_items),
+                fast_path=local_reply_fast_path,
+            )
             return {
                 "schema_version": 1,
-                "items": [*items, *evidence][: top_k * 2],
+                "items": out_items,
                 "available": True,
                 "routes": routes,
                 "evidence_view": view,
@@ -2045,6 +3077,7 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
             if identity not in seen_refs:
                 seen_refs.add(identity)
                 view_refs.append(ref)
+        evidence_started = loop.time()
         if not materials and ready_baseline.get("evidence_view"):
             # All useful material is already rendered. Recheck identity/policy
             # instead of sending the same ready atoms through SQLite again.
@@ -2059,6 +3092,7 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                 use_total_deadline=True,
             )
         else:
+            derivation_priority = 10 if purpose == "reply" else 0
             view_outcome = await run_route(
                 lambda: self.get_evidence_view(
                     scope,
@@ -2067,6 +3101,7 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                     purpose=purpose,
                     card_version=card_version,
                     allow_derivation=bool(materials),
+                    priority=derivation_priority,
                 ),
                 route="evidence_view",
                 origin=scope.get("umo", ""),
@@ -2076,6 +3111,94 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                 # baseline. Optional enrichment cannot consume that reserve.
                 use_total_deadline=False,
             )
+        narrative_phases["evidence"] = round((loop.time() - evidence_started) * 1000, 1)
+
+        def _build_fallback_summary_items() -> list[dict[str, Any]]:
+            if purpose != "reply" or not items:
+                return []
+            if not bool(
+                self.config_manager.get(
+                    "recall_engine.enable_unverified_summary_fallback", True
+                )
+            ):
+                return []
+            fallback_limit = max(
+                1,
+                min(
+                    int(
+                        self.config_manager.get(
+                            "recall_engine.unverified_summary_fallback_limit", 3
+                        )
+                        or 3
+                    ),
+                    20,
+                ),
+            )
+            cap = min(top_k, fallback_limit)
+            if cap <= 0:
+                return []
+            revoked_ids: set[str] = set()
+            latest_rev = self.peek_evidence_revision(scope)
+            for rev in (
+                latest_rev.get("revocations", [])
+                if isinstance(latest_rev, dict)
+                else ()
+            ):
+                if not isinstance(rev, dict):
+                    continue
+                target = str(rev.get("target_id") or "").strip()
+                if target:
+                    revoked_ids.add(target)
+                for affected in rev.get("affected_ids", ()) or ():
+                    val = str(affected or "").strip()
+                    if val:
+                        revoked_ids.add(val)
+
+            same_group_pool = [
+                row for row in items if not bool(row.get("is_cross_group", False))
+            ]
+            cross_group_pool = [
+                row for row in items if bool(row.get("is_cross_group", False))
+            ]
+            max_cross = max(1, cap // 2) if same_group_pool else cap
+            ordered_candidates = [*same_group_pool, *cross_group_pool[:max_cross]]
+            built: list[dict[str, Any]] = []
+            for row in ordered_candidates:
+                if len(built) >= cap:
+                    break
+                sid = str(row.get("source_id") or "").strip()
+                if (
+                    not sid
+                    or sid in revoked_ids
+                    or f"legacy_summary:{sid}" in revoked_ids
+                ):
+                    continue
+                raw_text = str(row.get("text") or "").strip()
+                if not raw_text:
+                    continue
+                is_cross = bool(row.get("is_cross_group", False))
+                if is_cross and not raw_text.startswith(CROSS_GROUP_MEMORY_PREFIX):
+                    raw_text = CROSS_GROUP_MEMORY_PREFIX + raw_text
+                if not raw_text.startswith(UNVERIFIED_SUMMARY_FALLBACK_PREFIX):
+                    raw_text = UNVERIFIED_SUMMARY_FALLBACK_PREFIX + raw_text
+                entry: dict[str, Any] = {
+                    "item_kind": "secondary_summary",
+                    "text": raw_text,
+                    "source_id": sid,
+                    "occurred_at": row.get("occurred_at"),
+                    "scope": dict(scope),
+                    "fact_kind": "secondary_summary",
+                    "unknown": True,
+                    "provenance_kind": "unverified_summary_fallback",
+                    "source_persona_id": row.get("source_persona_id"),
+                    "source_umo": row.get("source_umo"),
+                    "is_cross_group": is_cross,
+                }
+                if is_cross and row.get("source_group_label"):
+                    entry["source_group_label"] = row["source_group_label"]
+                built.append(entry)
+            return built
+
         baseline_preserved = False
         if (
             view_outcome.get("state") != "completed"
@@ -2119,6 +3242,45 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                 in {"invalid", "unavailable", "pending", "deferred", "timeout"}
                 else "unavailable"
             )
+            if status != "invalid":
+                fallback_items = _build_fallback_summary_items()
+                if fallback_items:
+                    fallback_view = (
+                        copy.deepcopy(value)
+                        if isinstance(value, dict)
+                        else EvidenceViewService._empty_view(
+                            "fallback_summary", purpose, card_version
+                        )
+                    )
+                    fallback_view["evidence_status"] = "fallback_summary"
+                    emit_narrative_log(
+                        "fallback_summary",
+                        item_count=len(fallback_items),
+                        fast_path=local_reply_fast_path,
+                    )
+                    return {
+                        "schema_version": 1,
+                        "items": fallback_items,
+                        "available": True,
+                        "routes": routes,
+                        "evidence_view": fallback_view,
+                        "evidence_status": "fallback_summary",
+                        "diagnostics": {
+                            "fallback_summary_count": len(fallback_items),
+                            "evidence_view_original_status": status,
+                            "rerank": self._effective_rerank_status(),
+                            "raw_legacy_summaries_returned": False,
+                            "source_text_logged": False,
+                            "ready_baseline_status": str(
+                                ready_baseline.get("diagnostic", "partial")
+                            )[:64],
+                            "baseline_preserved": baseline_preserved,
+                            "local_reply_fast_path": local_reply_fast_path,
+                            **self._narrative_runtime_diagnostics(
+                                call_started, route_failures, route_elapsed_ms, runtime
+                            ),
+                        },
+                    }
             unavailable = empty_reply(
                 "recall_deadline"
                 if status == "timeout"
@@ -2169,10 +3331,23 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                         "root_material_ids": atom.get("root_material_ids", []),
                     }
                 )
+        final_items = safe_items[: top_k * 4]
+        fallback_summary_count = 0
+        if not final_items:
+            fallback_items = _build_fallback_summary_items()
+            if fallback_items:
+                final_items = fallback_items
+                fallback_summary_count = len(fallback_items)
+                view["evidence_status"] = "fallback_summary"
+        emit_narrative_log(
+            str(view.get("evidence_status", "unavailable")),
+            item_count=len(final_items),
+            fast_path=local_reply_fast_path,
+        )
         return {
             "schema_version": 1,
-            "items": safe_items[: top_k * 4],
-            "available": bool(view.get("available")),
+            "items": final_items,
+            "available": bool(view.get("available")) or fallback_summary_count > 0,
             "routes": routes,
             "evidence_view": view,
             "evidence_status": view.get("evidence_status", "unavailable"),
@@ -2189,6 +3364,7 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                 )
                 + int(view.get("diagnostics", {}).get("typed_items_rejected", 0)),
                 "timeout": int(view.get("diagnostics", {}).get("timeout_count", 0)),
+                "fallback_summary_count": fallback_summary_count,
                 "rerank": self._effective_rerank_status(),
                 "raw_legacy_summaries_returned": False,
                 "source_text_logged": False,

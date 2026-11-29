@@ -29,6 +29,95 @@ class ConfigManager:
         self._legacy_injection_warned = False
         self._load_config()
 
+    @staticmethod
+    def _coerce_bool(value: Any, default: bool) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in {"true", "1", "yes", "on"}:
+                return True
+            if lowered in {"false", "0", "no", "off"}:
+                return False
+        return default
+
+    @staticmethod
+    def _coerce_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
+        if isinstance(value, bool) or value is None:
+            return default
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(minimum, min(maximum, parsed))
+
+    @staticmethod
+    def _normalize_str_sources(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple, set)):
+            return "\n".join(str(item).strip() for item in value if str(item).strip())
+        return str(value)
+
+    @classmethod
+    def _merge_extended_schema_fields(
+        cls, raw_config: dict[str, Any], validated_config: dict[str, Any]
+    ) -> None:
+        """Preserve schema keys added beyond the static Pydantic validator models."""
+        raw = raw_config if isinstance(raw_config, dict) else {}
+
+        raw_recall = raw.get("recall_engine")
+        raw_recall = raw_recall if isinstance(raw_recall, dict) else {}
+        recall = validated_config.setdefault("recall_engine", {})
+        if "query_rewrite_timeout_seconds" not in raw_recall:
+            recall["query_rewrite_timeout_seconds"] = 1.3
+        recall["enable_unverified_summary_fallback"] = cls._coerce_bool(
+            raw_recall.get("enable_unverified_summary_fallback"), True
+        )
+        recall["unverified_summary_fallback_limit"] = cls._coerce_int(
+            raw_recall.get("unverified_summary_fallback_limit"),
+            3,
+            minimum=1,
+            maximum=20,
+        )
+
+        raw_filtering = raw.get("filtering_settings")
+        raw_filtering = raw_filtering if isinstance(raw_filtering, dict) else {}
+        filtering = validated_config.setdefault("filtering_settings", {})
+        filtering["enable_cross_group_recall"] = cls._coerce_bool(
+            raw_filtering.get("enable_cross_group_recall"), True
+        )
+        filtering["shared_group_sources"] = cls._normalize_str_sources(
+            raw_filtering.get("shared_group_sources", "")
+        )
+
+        raw_sidecar = raw.get("evidence_sidecar")
+        raw_sidecar = raw_sidecar if isinstance(raw_sidecar, dict) else {}
+        sidecar = validated_config.get("evidence_sidecar")
+        if not isinstance(sidecar, dict):
+            sidecar = {}
+            validated_config["evidence_sidecar"] = sidecar
+        sidecar["per_scope_hourly_limit"] = cls._coerce_int(
+            raw_sidecar.get("per_scope_hourly_limit"),
+            60,
+            minimum=1,
+            maximum=1000,
+        )
+        sidecar["max_pending_per_scope"] = cls._coerce_int(
+            raw_sidecar.get("max_pending_per_scope"),
+            500,
+            minimum=10,
+            maximum=10000,
+        )
+        sidecar["stale_queue_days"] = cls._coerce_int(
+            raw_sidecar.get("stale_queue_days"),
+            7,
+            minimum=1,
+            maximum=365,
+        )
+
     def _load_config(self) -> None:
         """按 Pydantic 模型校验配置；非法配置直接抛出 ConfigurationError。"""
         try:
@@ -36,6 +125,7 @@ class ConfigManager:
         except Exception as exc:
             raise ConfigurationError(f"插件配置无效: {exc}") from exc
         self._config = config.model_dump()
+        self._merge_extended_schema_fields(self._raw_config, self._config)
 
         # 旧注入方式仅为配置兼容保留：运行时统一按 extra_user_content 处理，
         # 只在首次载入时提示一次，避免每次请求刷日志。
@@ -87,6 +177,7 @@ class ConfigManager:
 
         # 非法值在这里抛出 ValidationError（ValueError 子类），不写入宿主配置
         validated = validate_config(candidate).model_dump()
+        self._merge_extended_schema_fields(candidate, validated)
 
         for path in updates:
             parts = str(path).split(".")
@@ -178,3 +269,8 @@ class ConfigManager:
     def graph_memory(self) -> dict[str, Any]:
         """Graph-memory settings."""
         return self.get_section("graph_memory")
+
+    @property
+    def evidence_sidecar(self) -> dict[str, Any]:
+        """Evidence sidecar queue settings."""
+        return self.get_section("evidence_sidecar")

@@ -172,7 +172,7 @@ class HybridRetriever:
     rerank_min_score: float = 0.60
     rerank_high_confidence_score: float = 0.85
     rerank_medium_confidence_cap: int = 3
-    rerank_timeout_seconds: float = 1.2
+    rerank_timeout_seconds: float = 2.5
 
     def __init__(
         self,
@@ -232,9 +232,9 @@ class HybridRetriever:
             float(
                 self.config.get(
                     "rerank_timeout_seconds",
-                    self.config.get("retrieval_timeout_seconds", 1.2),
+                    self.config.get("retrieval_timeout_seconds", 2.5),
                 )
-                or 1.2
+                or 2.5
             ),
         )
 
@@ -286,6 +286,7 @@ class HybridRetriever:
         excluded_session_ids: tuple[str, ...] | None = None,
         *,
         skip_rerank: bool = False,
+        local_only: bool = False,
     ) -> list[HybridResult]:
         """
         执行混合检索
@@ -304,7 +305,9 @@ class HybridRetriever:
         if not query or not query.strip():
             return []
 
-        local_only = getattr(execution_context, "local_only", False) is True
+        local_only = bool(
+            local_only or getattr(execution_context, "local_only", False) is True
+        )
         retrieval_context = execution_context
         if getattr(execution_context, "remote_deadline", None) is not None:
             budget = execution_context.budget
@@ -702,6 +705,9 @@ class HybridRetriever:
             self._rerank_cache = OrderedDict()
             self._rerank_provider = provider
             self._rerank_retry_at = 0.0
+            self._rerank_consecutive_failures = 0
+        elif not hasattr(self, "_rerank_consecutive_failures"):
+            self._rerank_consecutive_failures = 0
 
         prepare_started = time.monotonic()
 
@@ -758,6 +764,7 @@ class HybridRetriever:
                     self._rerank_cache.clear()
                     self._rerank_provider = provider
                     self._rerank_retry_at = 0.0
+                    self._rerank_consecutive_failures = 0
                 now = time.monotonic()
                 cached = self._rerank_cache.get(key)
                 if cached is not None and now < cached[0]:
@@ -766,6 +773,7 @@ class HybridRetriever:
                 else:
                     self._rerank_cache.pop(key, None)
                     if now < self._rerank_retry_at:
+                        meta["cooldown_active"] = True
                         return candidates[:k], meta
                     provider_started = time.monotonic()
                     effective_timeout = (
@@ -787,7 +795,8 @@ class HybridRetriever:
                             raise ValueError("Invalid rerank scores")
                     except Exception as exc:
                         message = str(exc).lower()
-                        hard = any(
+                        status_code = getattr(exc, "status_code", None)
+                        hard = status_code in {400, 401, 403, 429} or any(
                             marker in message
                             for marker in (
                                 "400",
@@ -798,12 +807,33 @@ class HybridRetriever:
                                 "unauthorized",
                             )
                         )
+                        cooldown_seconds = 0.0
                         if self._rerank_provider is provider:
-                            self._rerank_retry_at = time.monotonic() + (
-                                300 if hard else 30
-                            )
+                            if hard:
+                                cooldown_seconds = 300.0
+                                self._rerank_retry_at = (
+                                    time.monotonic() + cooldown_seconds
+                                )
+                            else:
+                                self._rerank_consecutive_failures = (
+                                    int(
+                                        getattr(self, "_rerank_consecutive_failures", 0)
+                                    )
+                                    + 1
+                                )
+                                if self._rerank_consecutive_failures >= 3:
+                                    cooldown_seconds = 5.0
+                                    self._rerank_retry_at = (
+                                        time.monotonic() + cooldown_seconds
+                                    )
+                                else:
+                                    self._rerank_retry_at = 0.0
+                        meta["error"] = type(exc).__name__
+                        meta["cooldown_seconds"] = cooldown_seconds
                         logger.warning(
-                            "Rerank failed; using local ranking during cooldown: %s",
+                            "Rerank failed (consecutive=%d, cooldown=%.0fs); using local ranking: %s",
+                            int(getattr(self, "_rerank_consecutive_failures", 0)),
+                            cooldown_seconds,
                             type(exc).__name__,
                         )
                         return candidates[:k], meta
@@ -812,6 +842,9 @@ class HybridRetriever:
                             timings["rerank_provider"] = int(
                                 (time.monotonic() - provider_started) * 1000
                             )
+                    if self._rerank_provider is provider:
+                        self._rerank_consecutive_failures = 0
+                        self._rerank_retry_at = 0.0
                     self._rerank_cache[key] = (time.monotonic() + 45.0, rerank_results)
                     cache_limit = resolve_rerank_cache_max_size(
                         getattr(self, "context", None)

@@ -49,7 +49,7 @@ class RecallEngineConfig(BaseModel):
     rerank_min_score: float = Field(default=0.60, ge=0.0, le=1.0)
     rerank_high_confidence_score: float = Field(default=0.85, ge=0.0, le=1.0)
     rerank_medium_confidence_cap: int = Field(default=3, ge=1, le=20)
-    rerank_timeout_seconds: float = Field(default=1.2, ge=0.1, le=30.0)
+    rerank_timeout_seconds: float = Field(default=2.5, ge=0.1, le=30.0)
     query_rewrite_enabled: bool = True
     query_rewrite_provider_id: str = ""
     query_rewrite_timeout_seconds: float = Field(default=0.55, ge=0.1, le=10.0)
@@ -81,7 +81,7 @@ class RecallEngineConfig(BaseModel):
     fusion_agreement_bonus: float = Field(default=0.25, ge=0.0, le=1.0)
 
     narrative_total_timeout_seconds: float = Field(
-        default=6.0,
+        default=4.5,
         ge=0.1,
         le=7.0,
         description="叙事召回总预算（秒），应小于调用方超时",
@@ -95,7 +95,7 @@ class RecallEngineConfig(BaseModel):
     )
 
     narrative_hybrid_timeout_seconds: float = Field(
-        default=0.75,
+        default=3.2,
         ge=0.0,
         le=10.0,
         description="叙事链路可选语义检索预算（秒），0 表示禁用语义补充",
@@ -266,7 +266,7 @@ class GraphMemoryConfig(BaseModel):
     expansion_hops: int = Field(default=1, ge=1, le=2)
     second_hop_weight: float = Field(default=0.4, ge=0.0, le=1.0)
     dynamic_route_weighting: bool = True
-    graph_route_timeout_seconds: float = Field(default=3.5, ge=0.1, le=30.0)
+    graph_route_timeout_seconds: float = Field(default=2.0, ge=0.1, le=30.0)
     max_topics_per_memory: int = Field(default=6, ge=1, le=20)
     max_participants_per_memory: int = Field(default=8, ge=1, le=30)
     max_facts_per_memory: int = Field(default=8, ge=1, le=30)

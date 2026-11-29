@@ -52,6 +52,11 @@ SCHEMA_VERSION = 3
 RETRY_EXTENSION_VERSION = 1
 RETRY_DELAYS_SECONDS = (300, 900, 1800, 3600)
 MAX_INVALID_SCHEMA_ATTEMPTS = 3
+DEFAULT_PER_SCOPE_HOURLY_LIMIT = 60
+DEFAULT_MAX_PENDING_PER_SCOPE = 500
+DEFAULT_STALE_QUEUE_DAYS = 7
+QUEUE_PRIORITY_NORMAL = 0
+QUEUE_PRIORITY_HOT = 10
 
 
 def _json(value: Any) -> str:
@@ -418,6 +423,7 @@ class EvidenceSidecar:
                 projection_key TEXT NOT NULL, text_hash TEXT NOT NULL,
                 status TEXT NOT NULL, available_at REAL NOT NULL,
                 lease_id TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL, updated_at REAL NOT NULL
             )""")
             queue_columns = {
@@ -438,11 +444,19 @@ class EvidenceSidecar:
                 db.execute(
                     "ALTER TABLE evidence_derivation_queue ADD COLUMN text_hash TEXT NOT NULL DEFAULT ''"
                 )
+            if "priority" not in queue_columns:
+                db.execute(
+                    "ALTER TABLE evidence_derivation_queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
+                )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_evidence_queue_due ON evidence_derivation_queue(status,available_at,created_at)"
             )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_evidence_queue_scope ON evidence_derivation_queue(scope_key,status,available_at)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_evidence_queue_scope_priority "
+                "ON evidence_derivation_queue(scope_key,status,priority DESC,updated_at DESC,created_at DESC,material_id)"
             )
             db.execute("""CREATE TABLE IF NOT EXISTS evidence_queue_admissions (
                 admission_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -812,19 +826,73 @@ class EvidenceSidecar:
             and state["next_attempt_at"] <= now_value
         )
 
+    @staticmethod
+    def _trim_scope_pending_sync(
+        db: sqlite3.Connection,
+        scope_key: str,
+        max_pending_per_scope: int,
+        *,
+        exclude_material_id: str | None = None,
+    ) -> int:
+        cap = int(max_pending_per_scope)
+        if cap <= 0:
+            return 0
+        total_pending = int(
+            db.execute(
+                "SELECT COUNT(*) FROM evidence_derivation_queue "
+                "WHERE scope_key=? AND status IN ('queued','deferred','owner_wait')",
+                (scope_key,),
+            ).fetchone()[0]
+        )
+        excess = total_pending - cap
+        if excess <= 0:
+            return 0
+        params: list[Any] = [scope_key]
+        exclude_sql = ""
+        if exclude_material_id:
+            exclude_sql = "AND material_id<>? "
+            params.append(exclude_material_id)
+        params.append(excess)
+        cur = db.execute(
+            "DELETE FROM evidence_derivation_queue "
+            "WHERE scope_key=? AND material_id IN ("
+            "  SELECT material_id FROM evidence_derivation_queue "
+            f"  WHERE scope_key=? AND status IN ('deferred','owner_wait') {exclude_sql}"
+            "  ORDER BY priority ASC, updated_at ASC, created_at ASC, material_id ASC "
+            "  LIMIT ?"
+            ")",
+            (scope_key, *params),
+        )
+        return max(0, int(cur.rowcount))
+
     async def admit_material_job(
         self,
         descriptor: dict,
         now: float,
         queue_size: int = 128,
         owner_ready: bool = True,
+        *,
+        priority: int = QUEUE_PRIORITY_NORMAL,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
     ) -> str:
         return await asyncio.to_thread(
-            self._admit_material_job_sync, descriptor, now, queue_size, owner_ready
+            self._admit_material_job_sync,
+            descriptor,
+            now,
+            queue_size,
+            owner_ready,
+            priority,
+            max_pending_per_scope,
         )
 
     def _admit_material_job_sync(
-        self, descriptor: dict, now: float, queue_size: int, owner_ready: bool = True
+        self,
+        descriptor: dict,
+        now: float,
+        queue_size: int,
+        owner_ready: bool = True,
+        priority: int = QUEUE_PRIORITY_NORMAL,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
     ) -> str:
         material_id = str(descriptor.get("material_id", ""))
         scope_key = str(descriptor.get("scope_key", ""))
@@ -842,6 +910,8 @@ class EvidenceSidecar:
         umo = str(source_scope.get("umo") or "")
         locator_json = _json(locator)
         capacity = max(1, int(queue_size))
+        priority_val = int(priority)
+        pending_cap = max(0, int(max_pending_per_scope))
         with self._lock, self._session() as db:
             db.execute("BEGIN IMMEDIATE")
             material = db.execute(
@@ -873,7 +943,8 @@ class EvidenceSidecar:
                 db.commit()
                 return "terminal"
             existing = db.execute(
-                "SELECT status,available_at,lease_id,lease_until,source_locator_json,correction_revision,projection_key,text_hash "
+                "SELECT status,available_at,lease_id,lease_until,source_locator_json,"
+                "correction_revision,projection_key,text_hash,priority,updated_at "
                 "FROM evidence_derivation_queue WHERE material_id=? AND scope_key=?",
                 (material_id, scope_key),
             ).fetchone()
@@ -884,18 +955,28 @@ class EvidenceSidecar:
                     str(existing[2]),
                     float(existing[3]),
                 )
+                old_priority = int(existing[8]) if existing[8] is not None else 0
+                old_updated_at = float(existing[9]) if existing[9] is not None else 0.0
                 same_source = (
                     str(existing[6]) == str(descriptor.get("projection_key", ""))
                     and str(existing[7]) == str(descriptor.get("text_hash", ""))
                     and int(existing[5])
                     == int(descriptor.get("correction_revision", 0))
                 )
+                boosted_priority = max(old_priority, priority_val)
+                boosted_updated_at = max(old_updated_at, now)
                 if (
                     same_source
                     and old_status == "leased"
                     and old_lease
                     and old_lease_until > now
                 ):
+                    if boosted_priority > old_priority:
+                        db.execute(
+                            "UPDATE evidence_derivation_queue SET priority=? "
+                            "WHERE material_id=? AND scope_key=?",
+                            (boosted_priority, material_id, scope_key),
+                        )
                     db.commit()
                     return "duplicate"
                 if (
@@ -904,35 +985,63 @@ class EvidenceSidecar:
                     and old_status in {"queued", "deferred", "owner_wait"}
                 ):
                     db.execute(
-                        "UPDATE evidence_derivation_queue SET status='owner_wait',lease_id='',lease_until=0,updated_at=? "
-                        "WHERE material_id=? AND scope_key=?",
-                        (now, material_id, scope_key),
+                        "UPDATE evidence_derivation_queue SET status='owner_wait',lease_id='',lease_until=0,"
+                        "priority=?,updated_at=? WHERE material_id=? AND scope_key=?",
+                        (boosted_priority, boosted_updated_at, material_id, scope_key),
                     )
                     db.execute(
                         "UPDATE evidence_materials SET status='deferred',diagnostics_code='policy_unavailable',updated_at=? "
                         "WHERE material_id=? AND scope_key=? AND status NOT IN ('ready','invalidated','terminal')",
                         (now, material_id, scope_key),
                     )
+                    if pending_cap > 0:
+                        self._trim_scope_pending_sync(
+                            db,
+                            scope_key,
+                            pending_cap,
+                            exclude_material_id=material_id,
+                        )
                     db.commit()
                     return "owner_wait"
                 if same_source and old_status == "queued":
+                    db.execute(
+                        "UPDATE evidence_derivation_queue SET priority=?,updated_at=? "
+                        "WHERE material_id=? AND scope_key=?",
+                        (boosted_priority, boosted_updated_at, material_id, scope_key),
+                    )
                     db.commit()
                     return "duplicate"
                 if same_source and old_status == "owner_wait":
+                    db.execute(
+                        "UPDATE evidence_derivation_queue SET priority=?,updated_at=? "
+                        "WHERE material_id=? AND scope_key=?",
+                        (boosted_priority, boosted_updated_at, material_id, scope_key),
+                    )
                     db.commit()
                     return "deferred"
                 if same_source and old_status == "deferred" and old_available > now:
+                    db.execute(
+                        "UPDATE evidence_derivation_queue SET priority=?,updated_at=? "
+                        "WHERE material_id=? AND scope_key=?",
+                        (boosted_priority, boosted_updated_at, material_id, scope_key),
+                    )
                     db.commit()
                     return "deferred"
             if status == "failed" and retry_at > now:
                 db.execute(
                     """INSERT INTO evidence_derivation_queue(
-                    material_id,scope_key,umo,source_locator_json,correction_revision,projection_key,text_hash,status,available_at,lease_id,lease_until,created_at,updated_at
-                ) VALUES (?,?,?,?,?,?,?,'deferred',?,'',0,?,?)
+                    material_id,scope_key,umo,source_locator_json,correction_revision,projection_key,text_hash,status,available_at,lease_id,lease_until,priority,created_at,updated_at
+                ) VALUES (?,?,?,?,?,?,?,'deferred',?,'',0,?,?,?)
                 ON CONFLICT(material_id) DO UPDATE SET status='deferred',available_at=excluded.available_at,
                     umo=excluded.umo,source_locator_json=excluded.source_locator_json,correction_revision=excluded.correction_revision,
                     projection_key=excluded.projection_key,text_hash=excluded.text_hash,
-                    lease_id='',lease_until=0,updated_at=excluded.updated_at""",
+                    lease_id='',lease_until=0,
+                    priority=CASE WHEN evidence_derivation_queue.projection_key=excluded.projection_key
+                                       AND evidence_derivation_queue.text_hash=excluded.text_hash
+                                       AND evidence_derivation_queue.correction_revision=excluded.correction_revision
+                                  THEN MAX(evidence_derivation_queue.priority, excluded.priority)
+                                  ELSE excluded.priority END,
+                    updated_at=excluded.updated_at""",
                     (
                         material_id,
                         scope_key,
@@ -942,10 +1051,18 @@ class EvidenceSidecar:
                         str(descriptor.get("projection_key", "")),
                         str(descriptor.get("text_hash", "")),
                         retry_at,
+                        priority_val,
                         now,
                         now,
                     ),
                 )
+                if pending_cap > 0:
+                    self._trim_scope_pending_sync(
+                        db,
+                        scope_key,
+                        pending_cap,
+                        exclude_material_id=material_id,
+                    )
                 db.commit()
                 return "deferred"
             active = db.execute(
@@ -961,12 +1078,18 @@ class EvidenceSidecar:
             available_at = now if next_status == "queued" else max(now, retry_at)
             db.execute(
                 """INSERT INTO evidence_derivation_queue(
-                material_id,scope_key,umo,source_locator_json,correction_revision,projection_key,text_hash,status,available_at,lease_id,lease_until,created_at,updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,'',0,?,?)
+                material_id,scope_key,umo,source_locator_json,correction_revision,projection_key,text_hash,status,available_at,lease_id,lease_until,priority,created_at,updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,'',0,?,?,?)
             ON CONFLICT(material_id) DO UPDATE SET scope_key=excluded.scope_key,
                 umo=excluded.umo,source_locator_json=excluded.source_locator_json,correction_revision=excluded.correction_revision,
                 projection_key=excluded.projection_key,text_hash=excluded.text_hash,
-                status=excluded.status,available_at=excluded.available_at,lease_id='',lease_until=0,updated_at=excluded.updated_at""",
+                status=excluded.status,available_at=excluded.available_at,lease_id='',lease_until=0,
+                priority=CASE WHEN evidence_derivation_queue.projection_key=excluded.projection_key
+                                   AND evidence_derivation_queue.text_hash=excluded.text_hash
+                                   AND evidence_derivation_queue.correction_revision=excluded.correction_revision
+                              THEN MAX(evidence_derivation_queue.priority, excluded.priority)
+                              ELSE excluded.priority END,
+                updated_at=excluded.updated_at""",
                 (
                     material_id,
                     scope_key,
@@ -977,6 +1100,7 @@ class EvidenceSidecar:
                     str(descriptor.get("text_hash", "")),
                     next_status,
                     available_at,
+                    priority_val,
                     now,
                     now,
                 ),
@@ -995,6 +1119,13 @@ class EvidenceSidecar:
                     scope_key,
                 ),
             )
+            if pending_cap > 0:
+                self._trim_scope_pending_sync(
+                    db,
+                    scope_key,
+                    pending_cap,
+                    exclude_material_id=material_id,
+                )
             db.commit()
             return next_status
 
@@ -1002,7 +1133,7 @@ class EvidenceSidecar:
         self,
         now: float,
         queue_size: int = 128,
-        per_scope_hourly_limit: int = 24,
+        per_scope_hourly_limit: int = DEFAULT_PER_SCOPE_HOURLY_LIMIT,
         lease_seconds: float = 120,
         batch_size: int = 4,
     ) -> list[dict]:
@@ -1077,7 +1208,7 @@ class EvidenceSidecar:
                 "SELECT q.material_id,q.scope_key,q.source_locator_json,q.correction_revision,q.status,q.available_at, "
                 "m.material_kind,m.role,m.conversation_id,m.snapshot_fingerprint,m.source_position,m.source_family_id, "
                 "m.text_hash,m.projection_key,m.card_version,m.status,m.attempt_count,m.next_attempt_at,m.outcome_code, "
-                "COALESCE(r.correction_revision,0),q.projection_key,q.text_hash "
+                "COALESCE(r.correction_revision,0),q.projection_key,q.text_hash,q.priority "
                 "FROM evidence_derivation_queue q "
                 "JOIN evidence_materials m ON m.material_id=q.material_id AND m.scope_key=q.scope_key "
                 "LEFT JOIN evidence_scope_revisions r ON r.scope_key=q.scope_key "
@@ -1095,30 +1226,22 @@ class EvidenceSidecar:
                     "SELECT COUNT(*) FROM evidence_derivation_queue WHERE status IN ('queued','leased')"
                 ).fetchone()[0]
             )
+            capacity = max(1, int(queue_size))
             seen_scopes = set()
             for scope_id in scopes:
                 if len(claimed) >= max(1, int(batch_size)):
                     break
                 if scope_id in seen_scopes:
                     continue
-                # A deferred head item must not block work that already owns a
-                # queue slot in this scope. Prefer queued work while capacity
-                # is full; once a slot opens, the oldest eligible row wins.
-                capacity = max(1, int(queue_size))
-                status_sql = (
-                    "AND q.status='queued' "
-                    if active_count >= capacity
-                    else "AND q.status IN ('queued','deferred') "
-                )
+                # Hot/recent-first head selection within each scope while
+                # preserving fair round-robin across scopes.
                 due = db.execute(
                     head_sql
-                    + status_sql
-                    + "ORDER BY q.created_at,q.material_id LIMIT 1",
+                    + "AND q.status IN ('queued','deferred') "
+                    + "ORDER BY q.priority DESC,q.updated_at DESC,q.created_at DESC,q.material_id ASC LIMIT 1",
                     (scope_id, now),
                 ).fetchone()
                 if due is None:
-                    continue
-                if str(due[4]) == "deferred" and active_count >= capacity:
                     continue
                 material_id = str(due[0])
                 material_status, attempts, retry_at, outcome = (
@@ -1164,9 +1287,9 @@ class EvidenceSidecar:
                     continue
                 if material_status == "failed" and retry_at > now:
                     db.execute(
-                        "UPDATE evidence_derivation_queue SET status='deferred',available_at=?,updated_at=? "
+                        "UPDATE evidence_derivation_queue SET status='deferred',available_at=? "
                         "WHERE material_id=? AND scope_key=?",
-                        (retry_at, now, material_id, scope_id),
+                        (retry_at, material_id, scope_id),
                     )
                     continue
                 admitted = db.execute(
@@ -1179,12 +1302,14 @@ class EvidenceSidecar:
                         if admitted[1] is not None
                         else now + 3600
                     )
+                    # Preserve updated_at on hourly-limit deferral so old backlog
+                    # rows keep their true recency and remain eligible for stale pruning.
                     db.execute(
-                        "UPDATE evidence_derivation_queue SET status='deferred',available_at=?,updated_at=? "
+                        "UPDATE evidence_derivation_queue SET status='deferred',available_at=? "
                         "WHERE scope_key=? AND status IN ('queued','deferred') AND available_at<=? "
                         "AND EXISTS (SELECT 1 FROM evidence_materials m WHERE "
                         "m.material_id=evidence_derivation_queue.material_id AND m.scope_key=evidence_derivation_queue.scope_key)",
-                        (available_at, now, scope_id, now),
+                        (available_at, scope_id, now),
                     )
                     db.execute(
                         "UPDATE evidence_materials SET status='deferred',diagnostics_code='scope_hourly_limit',updated_at=? "
@@ -1208,6 +1333,24 @@ class EvidenceSidecar:
                         (now, material_id, scope_id),
                     )
                     continue
+                if str(due[4]) == "deferred" and active_count >= capacity:
+                    # Demote the coldest queued row back to deferred so a hotter
+                    # deferred item can claim a lease without exceeding capacity.
+                    victim = db.execute(
+                        "SELECT material_id,scope_key FROM evidence_derivation_queue "
+                        "WHERE status='queued' "
+                        "ORDER BY CASE WHEN scope_key=? THEN 0 ELSE 1 END,"
+                        "priority ASC,updated_at ASC,created_at ASC,material_id ASC LIMIT 1",
+                        (scope_id,),
+                    ).fetchone()
+                    if victim is None:
+                        continue
+                    db.execute(
+                        "UPDATE evidence_derivation_queue SET status='deferred' "
+                        "WHERE material_id=? AND scope_key=? AND status='queued'",
+                        (str(victim[0]), str(victim[1])),
+                    )
+                    active_count = max(0, active_count - 1)
                 lease_id = uuid.uuid4().hex
                 lease_until = now + max(5.0, float(lease_seconds))
                 db.execute(
@@ -1241,6 +1384,7 @@ class EvidenceSidecar:
                         "text_hash": str(due[12]),
                         "projection_key": str(due[13]),
                         "card_version": str(due[14]),
+                        "priority": int(due[22]) if due[22] is not None else 0,
                         "lease_id": lease_id,
                         "lease_until": lease_until,
                     }
@@ -1372,9 +1516,9 @@ class EvidenceSidecar:
             cursor = db.execute(
                 "UPDATE evidence_derivation_queue SET status='deferred',available_at=MAX(?,COALESCE(("
                 "SELECT next_attempt_at FROM evidence_materials WHERE evidence_materials.material_id="
-                "evidence_derivation_queue.material_id),0)),updated_at=? "
+                "evidence_derivation_queue.material_id),0)) "
                 "WHERE umo=? AND status='owner_wait'",
-                (now, now, umo),
+                (now, umo),
             )
             db.commit()
             return max(0, int(cursor.rowcount))
@@ -2255,13 +2399,147 @@ class EvidenceSidecar:
             "idempotent_replay": False,
         }
 
+    async def prune_stale_queue(
+        self,
+        stale_days: float = DEFAULT_STALE_QUEUE_DAYS,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
+        *,
+        now: float | None = None,
+        active_umos: set[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, int]:
+        """Safely purge stale owner_wait/deferred queue entries and cap per-scope backlog.
+
+        Only removes pending rows from ``evidence_derivation_queue``; never deletes
+        ``conversations.db`` raw messages or already-derived READY ``evidence_atoms``.
+        """
+        return await asyncio.to_thread(
+            self._prune_stale_queue_sync,
+            stale_days,
+            max_pending_per_scope,
+            now,
+            active_umos,
+        )
+
+    def _prune_stale_queue_sync(
+        self,
+        stale_days: float = DEFAULT_STALE_QUEUE_DAYS,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
+        now: float | None = None,
+        active_umos: set[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, int]:
+        with self._lock, self._session() as db:
+            return self._execute_prune_stale_queue_on_connection(
+                db,
+                stale_days=stale_days,
+                max_pending_per_scope=max_pending_per_scope,
+                now=now,
+                active_umos=active_umos,
+            )
+
+    @classmethod
+    def _execute_prune_stale_queue_on_connection(
+        cls,
+        db: sqlite3.Connection,
+        *,
+        stale_days: float = DEFAULT_STALE_QUEUE_DAYS,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
+        now: float | None = None,
+        active_umos: set[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, int]:
+        existing_tables = {
+            str(row[0])
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "evidence_derivation_queue" not in existing_tables:
+            return {
+                "owner_wait_pruned": 0,
+                "deferred_pruned": 0,
+                "inactive_umo_pruned": 0,
+                "capped_pruned": 0,
+                "total_pruned": 0,
+            }
+        now_ts = time.time() if now is None else float(now)
+        cutoff = now_ts - max(0.0, float(stale_days)) * 86400.0
+        cap = max(0, int(max_pending_per_scope))
+        owner_wait_pruned = 0
+        deferred_pruned = 0
+        inactive_umo_pruned = 0
+        capped_pruned = 0
+
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            cur = db.execute(
+                "DELETE FROM evidence_derivation_queue "
+                "WHERE status='owner_wait' AND updated_at < ?",
+                (cutoff,),
+            )
+            owner_wait_pruned += max(0, int(cur.rowcount))
+
+            cur = db.execute(
+                "DELETE FROM evidence_derivation_queue "
+                "WHERE status='deferred' AND updated_at < ?",
+                (cutoff,),
+            )
+            deferred_pruned += max(0, int(cur.rowcount))
+
+            if active_umos is not None:
+                allowed = sorted({str(u) for u in active_umos if str(u)})
+                if allowed:
+                    placeholders = ",".join("?" for _ in allowed)
+                    cur = db.execute(
+                        "DELETE FROM evidence_derivation_queue "
+                        f"WHERE status IN ('owner_wait','deferred') AND umo<>'' AND umo NOT IN ({placeholders})",
+                        tuple(allowed),
+                    )
+                else:
+                    cur = db.execute(
+                        "DELETE FROM evidence_derivation_queue "
+                        "WHERE status IN ('owner_wait','deferred') AND umo<>''"
+                    )
+                inactive_umo_pruned += max(0, int(cur.rowcount))
+
+            if cap > 0:
+                q_scopes = [
+                    str(r[0])
+                    for r in db.execute(
+                        "SELECT scope_key FROM evidence_derivation_queue "
+                        "WHERE status IN ('queued','deferred','owner_wait') "
+                        "GROUP BY scope_key HAVING COUNT(*) > ?",
+                        (cap,),
+                    ).fetchall()
+                ]
+                for sc in q_scopes:
+                    capped_pruned += cls._trim_scope_pending_sync(db, sc, cap)
+
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+        return {
+            "owner_wait_pruned": owner_wait_pruned,
+            "deferred_pruned": deferred_pruned,
+            "inactive_umo_pruned": inactive_umo_pruned,
+            "capped_pruned": capped_pruned,
+            "total_pruned": (
+                owner_wait_pruned
+                + deferred_pruned
+                + inactive_umo_pruned
+                + capped_pruned
+            ),
+        }
+
     async def prune_old(
         self,
         retention_days: int = 30,
         *,
         now: float | None = None,
         queue_retention_days: int | None = None,
+        stale_queue_days: float | None = None,
         max_rows_per_scope: int = 2000,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
     ) -> dict[str, int]:
         """清理过期失效/滞留 material、队列项、孤儿 atom/correction，并执行 WAL 截断与增量收缩。"""
         return await asyncio.to_thread(
@@ -2270,6 +2548,8 @@ class EvidenceSidecar:
             now,
             queue_retention_days,
             max_rows_per_scope,
+            stale_queue_days,
+            max_pending_per_scope,
         )
 
     @classmethod
@@ -2280,7 +2560,9 @@ class EvidenceSidecar:
         now: float | None = None,
         *,
         queue_retention_days: int | None = None,
+        stale_queue_days: float | None = None,
         max_rows_per_scope: int = 2000,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
     ) -> dict[str, int]:
         """对指定 sidecar SQLite 文件执行一次同步安全清理与 WAL 截断（不启动线程池）。"""
         db_path = Path(path)
@@ -2302,7 +2584,9 @@ class EvidenceSidecar:
                 retention_days=retention_days,
                 now=now,
                 queue_retention_days=queue_retention_days,
+                stale_queue_days=stale_queue_days,
                 max_rows_per_scope=max_rows_per_scope,
+                max_pending_per_scope=max_pending_per_scope,
             )
         finally:
             db.close()
@@ -2313,6 +2597,8 @@ class EvidenceSidecar:
         now: float | None = None,
         queue_retention_days: int | None = None,
         max_rows_per_scope: int = 2000,
+        stale_queue_days: float | None = None,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
     ) -> dict[str, int]:
         with self._lock, self._session() as db:
             stats = self._execute_prune_on_connection(
@@ -2320,7 +2606,9 @@ class EvidenceSidecar:
                 retention_days=retention_days,
                 now=now,
                 queue_retention_days=queue_retention_days,
+                stale_queue_days=stale_queue_days,
                 max_rows_per_scope=max_rows_per_scope,
+                max_pending_per_scope=max_pending_per_scope,
                 on_committed=self._load_revision_cache,
             )
         return stats
@@ -2332,17 +2620,21 @@ class EvidenceSidecar:
         retention_days: int = 30,
         now: float | None = None,
         queue_retention_days: int | None = None,
+        stale_queue_days: float | None = None,
         max_rows_per_scope: int = 2000,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
         on_committed=None,
     ) -> dict[str, int]:
         now_ts = time.time() if now is None else float(now)
         days = max(1, int(retention_days))
-        q_days = (
-            max(1, int(queue_retention_days))
-            if queue_retention_days is not None
-            else min(days, 14)
-        )
+        if stale_queue_days is not None:
+            q_days = max(0.0, float(stale_queue_days))
+        elif queue_retention_days is not None:
+            q_days = max(0.0, float(queue_retention_days))
+        else:
+            q_days = float(min(days, DEFAULT_STALE_QUEUE_DAYS))
         per_scope_cap = max(0, int(max_rows_per_scope))
+        queue_scope_cap = max(0, int(max_pending_per_scope))
         cutoff = now_ts - days * 86400.0
         queue_cutoff = now_ts - q_days * 86400.0
         admissions_cutoff = min(cutoff, now_ts - 86400.0)
@@ -2389,13 +2681,28 @@ class EvidenceSidecar:
                         (queue_cutoff,),
                     )
                     queue_pruned += max(0, cur.rowcount)
-                    if per_scope_cap > 0:
+                    effective_q_cap = (
+                        queue_scope_cap if queue_scope_cap > 0 else per_scope_cap
+                    )
+                    if effective_q_cap > 0:
+                        queue_cols = {
+                            str(row[1])
+                            for row in db.execute(
+                                "PRAGMA table_info(evidence_derivation_queue)"
+                            ).fetchall()
+                        }
+                        order_sql = (
+                            "priority DESC, updated_at DESC, created_at DESC, material_id ASC"
+                            if "priority" in queue_cols
+                            else "updated_at DESC, created_at DESC, material_id ASC"
+                        )
                         q_scopes = [
                             str(r[0])
                             for r in db.execute(
                                 "SELECT scope_key FROM evidence_derivation_queue "
+                                "WHERE status IN ('queued','deferred','owner_wait') "
                                 "GROUP BY scope_key HAVING COUNT(*) > ?",
-                                (per_scope_cap,),
+                                (effective_q_cap,),
                             ).fetchall()
                         ]
                         for sc in q_scopes:
@@ -2405,9 +2712,9 @@ class EvidenceSidecar:
                                 "AND material_id NOT IN ("
                                 "  SELECT material_id FROM evidence_derivation_queue "
                                 "  WHERE scope_key = ? "
-                                "  ORDER BY updated_at DESC LIMIT ?"
+                                f"  ORDER BY {order_sql} LIMIT ?"
                                 ")",
-                                (sc, sc, per_scope_cap),
+                                (sc, sc, effective_q_cap),
                             )
                             queue_pruned += max(0, cur.rowcount)
 

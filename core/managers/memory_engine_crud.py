@@ -1600,13 +1600,77 @@ class MemoryEngineCrudMixin:
         *,
         execution_context=None,
         diagnostics=None,
+        skip_rerank: bool = False,
+        sub_queries: tuple[str, ...] | list[str] | None = None,
+        temporal_intent: str | None = None,
+        time_hint_days: int | None = None,
+        phase_timings: dict[str, float] | None = None,
+        query_rewriter=None,
+        recent_messages=(),
+        local_only: bool = False,
     ) -> list[HybridResult]:
         """Optional scoped semantic enrichment; do not migrate old IDs or use broad caches."""
         from ..retrieval.narrative_history import allowed_memory
+        from ..retrieval.query_rewriter import should_rewrite_query
 
+        started = time.monotonic()
+        local_phases: dict[str, float] = (
+            phase_timings if phase_timings is not None else {}
+        )
         retriever = self.dual_route_retriever or self.hybrid_retriever
-        if not str(query).strip() or retriever is None:
+        raw_query = str(query or "").strip()
+        if not raw_query or retriever is None:
             return []
+        effective_local_only = bool(
+            local_only or getattr(execution_context, "local_only", False) is True
+        )
+        effective_query = raw_query
+        effective_sub_queries: tuple[str, ...] = (
+            tuple(sub_queries) if sub_queries else ()
+        )
+        effective_temporal_intent = temporal_intent
+        effective_time_hint_days = time_hint_days
+
+        # Optional conditional fast-LLM rewrite when caller supplies a QueryRewriter
+        # and the query is raw conversational text (skip JSON payloads / local_only).
+        if (
+            query_rewriter is not None
+            and not effective_local_only
+            and not raw_query.lstrip().startswith("{")
+        ):
+            should_trigger, _reason, heuristic_temporal, heuristic_days = (
+                should_rewrite_query(raw_query, recent_messages=recent_messages)
+            )
+            if effective_temporal_intent is None:
+                effective_temporal_intent = heuristic_temporal
+            if effective_time_hint_days is None:
+                effective_time_hint_days = heuristic_days
+            if should_trigger and getattr(query_rewriter, "enabled", False):
+                rw_timeout = getattr(query_rewriter, "timeout_seconds", 0.55)
+                if execution_context is not None and hasattr(
+                    execution_context, "budget"
+                ):
+                    rw_timeout = min(
+                        rw_timeout,
+                        max(0.05, execution_context.budget.remaining() * 0.4),
+                    )
+                rewrite_res = await query_rewriter.rewrite(
+                    raw_query,
+                    recent_messages=recent_messages,
+                    timeout_seconds=rw_timeout,
+                )
+                local_phases["rewrite"] = round(float(rewrite_res.elapsed_ms), 1)
+                if rewrite_res.rewritten:
+                    effective_query = rewrite_res.standalone_query
+                    if rewrite_res.sub_queries:
+                        effective_sub_queries = tuple(rewrite_res.sub_queries)
+                    effective_temporal_intent = rewrite_res.temporal_intent
+                    effective_time_hint_days = rewrite_res.time_hint_days
+            else:
+                local_phases.setdefault("rewrite", 0.0)
+        else:
+            local_phases.setdefault("rewrite", 0.0)
+
         # Keep final lifecycle validation on the original deadline. Optional
         # retrieval/reranking must return before consuming that reserve.
         from ..retrieval.narrative_plan import NarrativeSearchPlan
@@ -1643,12 +1707,32 @@ class MemoryEngineCrudMixin:
             graph_ceiling=outer_k * 2,
         )
         route_diag = diagnostics if isinstance(diagnostics, dict) else {}
-        options = {
+        options: dict[str, Any] = {
             "execution_context": retrieval_context,
             "diagnostics": route_diag,
             "narrative_plan": plan,
         }
-        results = await retriever.search(query, outer_k, origin, None, **options)
+        v2_options: dict[str, Any] = {}
+        if skip_rerank or effective_local_only:
+            v2_options["skip_rerank"] = True
+        if effective_local_only:
+            v2_options["local_only"] = True
+        if retriever is self.dual_route_retriever:
+            v2_options["phase_timings"] = local_phases
+            if effective_sub_queries:
+                v2_options["sub_queries"] = effective_sub_queries
+            if effective_temporal_intent is not None:
+                v2_options["temporal_intent"] = effective_temporal_intent
+            if effective_time_hint_days is not None:
+                v2_options["time_hint_days"] = effective_time_hint_days
+        try:
+            results = await retriever.search(
+                effective_query, outer_k, origin, None, **options, **v2_options
+            )
+        except TypeError:
+            results = await retriever.search(
+                effective_query, outer_k, origin, None, **options
+            )
         if not results and not route_diag.get("rerank_rejected_all"):
             # An optional expansion/fusion failure must not erase a previously
             # validated batch. These are hints; the checks below run again.
@@ -1661,6 +1745,8 @@ class MemoryEngineCrudMixin:
             row for row in results if allowed_memory(row.metadata, (origin,), personas)
         ]
         results = self._filter_by_retrieval_policy(results)
+        return_limit = min(outer_k, max(k * 2, 10)) if skip_rerank else k
+        atom_policy_started = time.monotonic()
         if execution_context is not None:
             outcome = await execution_context.run(
                 "semantic_atom_policy",
@@ -1668,12 +1754,41 @@ class MemoryEngineCrudMixin:
                 results,
                 discriminator={"document_ids": [row.doc_id for row in results]},
             )
-            return (
-                (outcome.get("value") or [])[:k]
+            final_rows = (
+                (outcome.get("value") or [])[:return_limit]
                 if outcome.get("state") == "completed"
                 else []
             )
-        return (await self._apply_atom_policy(results))[:k]
+        else:
+            final_rows = (await self._apply_atom_policy(results))[:return_limit]
+        local_phases["atom_policy"] = round(
+            local_phases.get("atom_policy", 0.0)
+            + (time.monotonic() - atom_policy_started) * 1000,
+            1,
+        )
+        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        log_outcome = (
+            "rejected_all"
+            if route_diag.get("rerank_rejected_all")
+            else ("ready" if final_rows else "empty")
+        )
+        if not skip_rerank:
+            logger.info(
+                "[LMRecall] narrative outcome=%s elapsed_ms=%.1f items=%d phases=%s",
+                log_outcome,
+                elapsed_ms,
+                len(final_rows),
+                local_phases,
+            )
+        else:
+            logger.debug(
+                "[LMRecall] narrative_origin outcome=%s elapsed_ms=%.1f candidates=%d phases=%s",
+                log_outcome,
+                elapsed_ms,
+                len(final_rows),
+                local_phases,
+            )
+        return final_rows
 
     def schedule_recall_access_touch(self, memory_ids, atom_ids=()) -> str:
         """Bounded owner-only access touch after candidates survive final filtering."""

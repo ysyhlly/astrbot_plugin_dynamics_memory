@@ -35,6 +35,7 @@ from .memory_processor_parse import (
     check_summary_quality,
     ensure_list,
     extract_participant_identities,
+    filter_superseded_memory_ids,
     format_conversation,
     normalize_parsed_data,
     parse_llm_response,
@@ -115,6 +116,49 @@ _QUALITY_RETRY_GENERIC_REFERENCE_SUFFIX = (
 )
 
 
+def _format_candidate_memories_section(
+    candidate_memories: list[dict[str, Any]] | None,
+) -> str:
+    """Format similar active memories as a dynamic USER-prompt tail section.
+
+    Keeping candidates strictly in the user prompt preserves the static
+    ``system_prompt`` prefix cache across calls.
+    """
+    if not candidate_memories:
+        return ""
+    lines: list[str] = []
+    seen_ids: set[int] = set()
+    for item in candidate_memories:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+            continue
+        if raw_id in seen_ids:
+            continue
+        raw_text = str(
+            item.get("summary") or item.get("content") or item.get("text") or ""
+        ).strip()
+        if not raw_text:
+            continue
+        seen_ids.add(raw_id)
+        compact = " ".join(raw_text.split())
+        if len(compact) > 200:
+            compact = compact[:200] + "…"
+        date_str = str(item.get("date") or "").strip()
+        header = f"[ID: {raw_id} | {date_str}]" if date_str else f"[ID: {raw_id}]"
+        lines.append(f"- {header} {compact}")
+        if len(lines) >= 5:
+            break
+    if not lines:
+        return ""
+    return (
+        "\n\n# 已有相关旧记忆（仅供冲突取代对照；仅当本次对话明确推翻/更新/取消/完成其中某条时，"
+        "才在 superseded_memory_ids 中填写对应整数 ID，否则留空 []）\n"
+        + "\n".join(lines)
+    )
+
+
 def _render_reflection_prompts(
     template: str,
     conversation_text: str,
@@ -122,6 +166,7 @@ def _render_reflection_prompts(
     *,
     has_source_event_id: bool = False,
     quality_feedback: str | None = None,
+    candidate_memories: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Split static reflection instructions from dynamic per-call conversation payload.
 
@@ -133,8 +178,8 @@ def _render_reflection_prompts(
       for cross-group and cross-retry prefix caching.
     - Custom templates without ``# 对话历史`` (or with dynamic placeholders in the
       leading prefix) fall back cleanly to ``("", rendered_user_prompt)``.
-    - Dynamic time (``{current_date}``) and retry ``quality_feedback`` always sit
-      at the tail of ``user_prompt``.
+    - Dynamic time (``{current_date}``), optional ``candidate_memories``, and
+      retry ``quality_feedback`` always sit at the tail of ``user_prompt``.
     """
     working = template
     append_current_date = False
@@ -180,6 +225,9 @@ def _render_reflection_prompts(
         prompt += _SOURCE_CONSTRAINT_SUFFIX
     if append_current_date:
         prompt += f"\n当前日期时间: {current_date}"
+    candidate_section = _format_candidate_memories_section(candidate_memories)
+    if candidate_section:
+        prompt += candidate_section
     if quality_feedback == "summary_generic_reference":
         prompt += _QUALITY_RETRY_GENERIC_REFERENCE_SUFFIX
     return static_prefix, prompt
@@ -192,6 +240,7 @@ def _render_reflection_user_prompt(
     *,
     has_source_event_id: bool = False,
     quality_feedback: str | None = None,
+    candidate_memories: list[dict[str, Any]] | None = None,
 ) -> str:
     """Backward-compatible wrapper returning only the dynamic reflection user prompt."""
     _, prompt = _render_reflection_prompts(
@@ -200,6 +249,7 @@ def _render_reflection_user_prompt(
         current_date,
         has_source_event_id=has_source_event_id,
         quality_feedback=quality_feedback,
+        candidate_memories=candidate_memories,
     )
     return prompt
 
@@ -820,6 +870,7 @@ class MemoryProcessor:
         persona_id: str | None = None,
         quality_feedback: str | None = None,
         allow_degraded_quality: bool = False,
+        candidate_memories: list[dict[str, Any]] | None = None,
     ) -> tuple[str, dict[str, Any], float]:
         """
         处理对话历史,生成结构化记忆
@@ -829,6 +880,8 @@ class MemoryProcessor:
             is_group_chat: 是否为群聊
             persona_id: 人格ID,用于获取人格提示词
             quality_feedback: Previous quality rejection code for this source window.
+            candidate_memories: Optional list of similar active memories in the same
+                scope & persona for conservative conflict supersede detection.
 
         Returns:
             tuple: (content, metadata, importance)
@@ -850,7 +903,7 @@ class MemoryProcessor:
 
         # 2. 选择合适的提示词模板（每次从 PromptManager 读取，确保 WebUI 保存后立即生效）
         # 使用 replace 而非 format，避免对话内容中的大括号导致解析错误；
-        # 静态规则/输出格式/示例拆分进入 system_prompt，动态对话、时间与重试反馈留在 user prompt。
+        # 静态规则/输出格式/示例拆分进入 system_prompt，动态对话、候选旧记忆、时间与重试反馈留在 user prompt。
         current_date = self._current_date_str()
         static_template_prefix, prompt = _render_reflection_prompts(
             self._get_chat_prompt(is_group_chat),
@@ -860,6 +913,7 @@ class MemoryProcessor:
                 message.metadata.get("source_event_id") for message in messages
             ),
             quality_feedback=quality_feedback,
+            candidate_memories=candidate_memories,
         )
 
         # 3. 调用LLM生成结构化记忆
@@ -870,7 +924,7 @@ class MemoryProcessor:
             )
             logger.debug(f"[MemoryProcessor] Prompt 模板长度={len(prompt)}")
 
-            # 构建严格静态的 system_prompt（人格提示 + 静态反思规则；重试反馈不写入 system_prompt）
+            # 构建严格静态的 system_prompt（人格提示 + 静态反思规则；候选旧记忆与重试反馈不写入 system_prompt）
             base_system_prompt = await self._build_system_prompt_with_persona(
                 persona_id
             )
@@ -893,6 +947,33 @@ class MemoryProcessor:
 
             # 4. 解析LLM响应
             structured_data = parse_llm_response(llm_response_text, is_group_chat)
+
+            # 4.1 严格校验 superseded_memory_ids：只接受真实出现在本次候选集内的整数 ID
+            allowed_candidate_ids = (
+                {
+                    int(item["id"])
+                    for item in candidate_memories
+                    if isinstance(item, dict)
+                    and isinstance(item.get("id"), int)
+                    and not isinstance(item.get("id"), bool)
+                    and item["id"] > 0
+                }
+                if candidate_memories
+                else set()
+            )
+            raw_superseded = structured_data.get("superseded_memory_ids")
+            validated_superseded = filter_superseded_memory_ids(
+                raw_superseded, allowed_candidate_ids
+            )
+            if validated_superseded:
+                structured_data["superseded_memory_ids"] = validated_superseded
+            else:
+                structured_data.pop("superseded_memory_ids", None)
+            if raw_superseded and len(validated_superseded) < len(raw_superseded):
+                logger.info(
+                    "[MemoryProcessor] 已过滤不在候选集内的 superseded_memory_ids: "
+                    f"raw={raw_superseded}, accepted={validated_superseded}"
+                )
 
             # 4.5 质量校验：低质量总结默认不写入主库，由调用方按可重试失败处理
             quality_check = check_summary_quality(structured_data)

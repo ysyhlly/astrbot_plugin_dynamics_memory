@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import aiosqlite
 
 from ..core.models.graph_models import GraphEdge, GraphEntry, GraphNode
@@ -620,6 +622,57 @@ class GraphStoreWriteMixin:
         normalized_ids = sorted({int(item) for item in source_memory_ids})
         async with write_transaction(self, foreign_keys=True) as db:
             return await self._delete_memories_in_tx(db, normalized_ids)
+
+    async def deactivate_edges_for_memories(
+        self,
+        memory_ids: Sequence[int],
+    ) -> int:
+        """Mark active graph edges owned by archived/superseded memories as inactive.
+
+        Processes ``memory_ids`` in chunks of ``_SQLITE_BATCH_SIZE`` inside a single
+        write transaction using ``idx_graph_edges_memory_id``.
+
+        Args:
+            memory_ids: Source memory identifiers whose active edges should be
+                transitioned to ``status = 'inactive'``.
+
+        Returns:
+            Total number of edge rows transitioned from ``'active'`` to ``'inactive'``.
+        """
+        if not memory_ids:
+            return 0
+
+        normalized_ids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in memory_ids:
+            try:
+                mid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if mid not in seen:
+                seen.add(mid)
+                normalized_ids.append(mid)
+        if not normalized_ids:
+            return 0
+
+        normalized_ids.sort()
+        now = self._now_iso()
+        deactivated = 0
+        async with write_transaction(self, foreign_keys=True) as db:
+            for batch in self._chunked(normalized_ids, self._SQLITE_BATCH_SIZE):
+                placeholders = ",".join("?" * len(batch))
+                cursor = await db.execute(
+                    f"""
+                    UPDATE graph_edges
+                    SET status = 'inactive', updated_at = ?
+                    WHERE source_memory_id IN ({placeholders})
+                      AND status = 'active'
+                    """,
+                    (now, *batch),
+                )
+                if cursor.rowcount and cursor.rowcount > 0:
+                    deactivated += int(cursor.rowcount)
+        return deactivated
 
     async def list_orphan_nodes(self, *, limit: int = 50) -> list[dict[str, object]]:
         """List graph nodes that have no edges and no entry links."""

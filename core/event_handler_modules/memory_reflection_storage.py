@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import time
 from contextlib import nullcontext
+from datetime import datetime
 from typing import Any
 
 from astrbot.api import logger
@@ -21,6 +22,7 @@ from ..memory_source import (
     summary_window_fingerprint,
 )
 from ..models.conversation_models import Message
+from ..processors.memory_processor_parse import filter_superseded_memory_ids
 
 _DEFAULT_MEMORY_SCOPE = object()
 MANAGED_WINDOW_REFUSED = object()
@@ -29,6 +31,162 @@ _SUMMARY_RETRY_BACKOFF_SECONDS = (60, 300, 900)
 
 class MemoryReflectionStorageMixin:
     """后台总结任务与提交补偿；宿主状态由 MemoryReflection 持有。"""
+
+    _SUPERSEDE_CANDIDATE_TIMEOUT_SECONDS = 2.5
+    _SUPERSEDE_DEFAULT_MAX_CANDIDATES = 5
+
+    async def _fetch_supersede_candidates(
+        self,
+        history_messages: list[Message],
+        *,
+        memory_scope: str | None,
+        persona_id: Any,
+        max_candidates: int = _SUPERSEDE_DEFAULT_MAX_CANDIDATES,
+    ) -> list[dict[str, Any]]:
+        """召回同作用域、同人格的 Top 3–5 条相似活跃旧记忆，供冲突取代对照。
+
+        任何检索/超时异常均优雅降级为空列表，不阻塞反思主流程。
+        """
+        engine = getattr(self, "memory_engine", None)
+        if engine is None or not history_messages:
+            return []
+
+        config_manager = getattr(self, "config_manager", None)
+        if config_manager is not None:
+            try:
+                if not bool(
+                    config_manager.get(
+                        "reflection_engine.enable_conflict_supersede", True
+                    )
+                ):
+                    return []
+                configured_max = config_manager.get(
+                    "reflection_engine.supersede_max_candidates", max_candidates
+                )
+                if configured_max is not None:
+                    max_candidates = max(1, min(int(configured_max), 5))
+            except (TypeError, ValueError):
+                max_candidates = self._SUPERSEDE_DEFAULT_MAX_CANDIDATES
+        else:
+            max_candidates = max(1, min(int(max_candidates), 5))
+
+        search_fn = getattr(engine, "search_memories", None)
+        if not callable(search_fn):
+            return []
+
+        snippets: list[str] = []
+        total_chars = 0
+        for msg in history_messages:
+            text = Message.content_to_text(getattr(msg, "content", "")).strip()
+            if not text:
+                continue
+            snippets.append(text)
+            total_chars += len(text) + 1
+            if total_chars >= 800:
+                break
+        query_text = " ".join(snippets).strip()[:800]
+        if len(query_text) < 2:
+            return []
+
+        try:
+            search_params = inspect.signature(search_fn).parameters
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in search_params.values()
+            )
+        except (TypeError, ValueError):
+            search_params = {}
+            has_varkw = False
+
+        search_kwargs: dict[str, Any] = {
+            "query": query_text,
+            "k": max(max_candidates * 2, 5),
+            "session_id": memory_scope,
+            "persona_id": persona_id,
+        }
+        optional_kwargs = {
+            "touch_access": False,
+            "cache_results": False,
+            "allow_legacy_session_migration": False,
+            "skip_rerank": True,
+        }
+        for key, value in optional_kwargs.items():
+            if has_varkw or key in search_params:
+                search_kwargs[key] = value
+
+        try:
+            async with asyncio.timeout(self._SUPERSEDE_CANDIDATE_TIMEOUT_SECONDS):
+                raw_results = await search_fn(**search_kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("[LMReflection] 冲突取代候选召回失败，降级为空候选集: %s", exc)
+            return []
+
+        expected_persona = persona_id or None
+        candidates: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for item in raw_results or []:
+            doc_id = getattr(item, "doc_id", None)
+            if doc_id is None and isinstance(item, dict):
+                doc_id = item.get("doc_id", item.get("id"))
+            if isinstance(doc_id, bool) or not isinstance(doc_id, int) or doc_id <= 0:
+                continue
+            if doc_id in seen_ids:
+                continue
+
+            meta = getattr(item, "metadata", None)
+            if meta is None and isinstance(item, dict):
+                meta = item.get("metadata")
+            if not isinstance(meta, dict):
+                meta = {}
+
+            # 严格校验同作用域、同人格且当前仍为未取代的活跃记忆
+            if str(meta.get("status") or "active") != "active":
+                continue
+            if meta.get("superseded_by") is not None:
+                continue
+            if memory_scope is not None and meta.get("session_id") != memory_scope:
+                continue
+            if (meta.get("persona_id") or None) != expected_persona:
+                continue
+
+            raw_content = getattr(item, "content", None)
+            if raw_content is None and isinstance(item, dict):
+                raw_content = item.get("content") or item.get("text")
+            summary = str(
+                meta.get("persona_summary")
+                or meta.get("canonical_summary")
+                or raw_content
+                or ""
+            ).strip()
+            if not summary:
+                continue
+
+            date_str = str(meta.get("source_time_label") or "").strip()
+            if not date_str:
+                create_ts = meta.get("create_time")
+                if isinstance(create_ts, (int, float)) and not isinstance(
+                    create_ts, bool
+                ):
+                    try:
+                        date_str = datetime.fromtimestamp(float(create_ts)).strftime(
+                            "%Y-%m-%d"
+                        )
+                    except (OSError, OverflowError, ValueError):
+                        date_str = ""
+
+            seen_ids.add(doc_id)
+            candidates.append(
+                {
+                    "id": doc_id,
+                    "summary": " ".join(summary.split())[:200],
+                    "date": date_str,
+                }
+            )
+            if len(candidates) >= max_candidates:
+                break
+
+        return candidates
 
     async def _persist_summary_memory(
         self,
@@ -400,26 +558,41 @@ class MemoryReflectionStorageMixin:
                         and pending.get("end_index") == end_index
                         else 0
                     )
+                    proc_fn = getattr(
+                        self.memory_processor, "process_conversation", None
+                    )
+                    try:
+                        sig_params = inspect.signature(proc_fn).parameters
+                        has_proc_varkw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig_params.values()
+                        )
+                    except (TypeError, ValueError):
+                        sig_params = {}
+                        has_proc_varkw = False
+
                     if (
                         retry_count >= SUMMARY_RETRY_LIMIT - 1
                         or prev_exhausted_cycles >= 1
                     ):
-                        proc_fn = getattr(
-                            self.memory_processor, "process_conversation", None
+                        accepts_degraded = (
+                            "allow_degraded_quality" in sig_params or has_proc_varkw
                         )
-                        try:
-                            sig_params = inspect.signature(proc_fn).parameters
-                            accepts_degraded = (
-                                "allow_degraded_quality" in sig_params
-                                or any(
-                                    p.kind == inspect.Parameter.VAR_KEYWORD
-                                    for p in sig_params.values()
-                                )
-                            )
-                        except (TypeError, ValueError):
-                            accepts_degraded = False
                         if accepts_degraded:
                             quality_options["allow_degraded_quality"] = True
+
+                    # 反思前安全召回同作用域/同人格相似活跃旧记忆，供保守冲突取代对照
+                    supersede_candidates = await self._fetch_supersede_candidates(
+                        history_messages,
+                        memory_scope=memory_scope,
+                        persona_id=persona_id,
+                    )
+                    allowed_supersede_ids = {
+                        int(item["id"]) for item in supersede_candidates
+                    }
+                    if "candidate_memories" in sig_params or has_proc_varkw:
+                        quality_options["candidate_memories"] = supersede_candidates
+
                     (
                         content,
                         metadata,
@@ -430,6 +603,16 @@ class MemoryReflectionStorageMixin:
                         persona_id=persona_id,
                         **quality_options,
                     )
+
+                    # 双重防线：严格校验 superseded_memory_ids 只能来自本次同作用域/同人格候选集
+                    validated_superseded_ids = filter_superseded_memory_ids(
+                        metadata.get("superseded_memory_ids"),
+                        allowed_supersede_ids,
+                    )
+                    if validated_superseded_ids:
+                        metadata["superseded_memory_ids"] = validated_superseded_ids
+                    else:
+                        metadata.pop("superseded_memory_ids", None)
 
                     # Visibility is derived from the trusted originating UMO,
                     # never from model-produced summary metadata. Private-derived
@@ -628,10 +811,51 @@ class MemoryReflectionStorageMixin:
                             f"[{session_id}] 检测到近重复记忆，已合并到 #{memory_id}"
                             f"（相似度={dedup_similarity:.3f}），未新增记忆"
                         )
+                        if validated_superseded_ids:
+                            targets = [
+                                mid
+                                for mid in validated_superseded_ids
+                                if mid != memory_id
+                            ]
+                            mark_fn = getattr(
+                                self.memory_engine, "mark_memories_superseded", None
+                            )
+                            if targets and callable(mark_fn):
+                                try:
+                                    await mark_fn(targets, memory_id)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as sup_err:
+                                    logger.warning(
+                                        f"[{session_id}] 合并后标记被取代记忆失败: {sup_err}"
+                                    )
                     else:
                         logger.info(
                             f"[{session_id}] 成功存储对话记忆（{len(history_messages)}条消息，重要性={importance:.2f}）"
                         )
+
+                    if memory_id is not None and validated_superseded_ids:
+                        targets = [
+                            mid for mid in validated_superseded_ids if mid != memory_id
+                        ]
+                        graph_store = getattr(self.memory_engine, "graph_store", None)
+                        if graph_store is None:
+                            graph_mgr = getattr(
+                                self.memory_engine, "graph_memory_manager", None
+                            )
+                            graph_store = getattr(graph_mgr, "graph_store", None)
+                        deactivate_fn = getattr(
+                            graph_store, "deactivate_edges_for_memories", None
+                        )
+                        if targets and callable(deactivate_fn):
+                            try:
+                                await deactivate_fn(targets)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as graph_err:
+                                logger.debug(
+                                    f"[{session_id}] 被取代记忆停用图谱边失败（将由日维护补齐）: {graph_err}"
+                                )
 
                 # 成功：更新已总结的位置，清除待处理记录（原子校验修订号，
                 # 避免把游标写回回滚前的旧位置）

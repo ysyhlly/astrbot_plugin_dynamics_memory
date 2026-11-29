@@ -5,15 +5,23 @@ MemoryProcessor 的解析、校验与格式化辅助函数
 """
 
 import json
+import math
 import re
+import time
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from astrbot.api import logger
 
 from ..base.exceptions import MemoryParseError
 from ..models.conversation_models import Message
+
+VALID_TEMPORAL_KINDS: tuple[str, ...] = ("evergreen", "ephemeral_state", "plan_todo")
+EPHEMERAL_DEFAULT_TTL_DAYS = 14
+PLAN_TODO_GRACE_DAYS = 3
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:$|[T\s])")
 
 
 def try_fix_json(text: str) -> str:
@@ -206,7 +214,31 @@ def extract_by_regex(text: str, is_group_chat: bool) -> dict[str, Any] | None:
                 facts = re.findall(r'"([^"]+)"', facts_str)
                 data["key_facts"] = facts[:5]
 
+            # 提取可选 temporal_kind / valid_until / superseded_memory_ids
+            tk_match = re.search(r'"temporal_kind"\s*:\s*"([^"]+)"', text)
+            if tk_match:
+                data["temporal_kind"] = tk_match.group(1)
+
+            vu_match = re.search(r'"valid_until"\s*:\s*"([^"]+)"', text)
+            if vu_match:
+                data["valid_until"] = vu_match.group(1)
+
+            sup_match = re.search(
+                r'"superseded_memory_ids"\s*:\s*\[(.*?)\]', text, re.DOTALL
+            )
+            if sup_match:
+                raw_nums = re.findall(r"-?\d+", sup_match.group(1))
+                data["superseded_memory_ids"] = [int(x) for x in raw_nums]
+
         if extracted:
+            raw_importance = data.get("importance")
+            data = normalize_parsed_data(data, is_group_chat)
+            if (
+                isinstance(raw_importance, (int, float))
+                and not isinstance(raw_importance, bool)
+                and not (0.0 <= float(raw_importance) <= 1.0)
+            ):
+                data["importance"] = float(raw_importance)
             logger.info(
                 f"[MemoryProcessor] 正则提取完成，提取到的字段: {list(data.keys())}"
             )
@@ -220,13 +252,19 @@ def extract_by_regex(text: str, is_group_chat: bool) -> dict[str, Any] | None:
     return data if extracted else None
 
 
-def normalize_parsed_data(data: dict, is_group_chat: bool) -> dict[str, Any]:
+def normalize_parsed_data(
+    data: dict,
+    is_group_chat: bool,
+    *,
+    reference_ts: float | None = None,
+) -> dict[str, Any]:
     """
     规范化解析后的数据（补充缺失字段、类型转换）
 
     Args:
         data: 解析后的原始字典
         is_group_chat: 是否为群聊
+        reference_ts: 可选参考时间戳（用于计算默认 TTL 过期时间）
 
     Returns:
         规范化后的字典
@@ -252,6 +290,16 @@ def normalize_parsed_data(data: dict, is_group_chat: bool) -> dict[str, Any]:
             data["superseded_memory_ids"]
         )
 
+    # 可选时效字段：temporal_kind / valid_until / expires_at
+    temporal_kind, valid_until, expires_at = resolve_temporal_ttl(
+        data.get("temporal_kind"),
+        data.get("valid_until"),
+        reference_ts=reference_ts,
+    )
+    data["temporal_kind"] = temporal_kind
+    data["valid_until"] = valid_until
+    data["expires_at"] = expires_at
+
     if is_group_chat:
         data["participants"] = ensure_list(data.get("participants", []))
 
@@ -266,13 +314,118 @@ def normalize_memory_ids(value: Any) -> list[int]:
     for item in value:
         if isinstance(item, bool):
             continue
-        try:
-            parsed = int(item)
-        except (TypeError, ValueError):
+        if isinstance(item, float) and not item.is_integer():
             continue
+        if isinstance(item, str):
+            stripped = item.strip()
+            if not re.fullmatch(r"\d+", stripped):
+                continue
+            parsed = int(stripped)
+        elif isinstance(item, int):
+            parsed = item
+        else:
+            try:
+                parsed = int(item)
+            except (TypeError, ValueError):
+                continue
         if parsed > 0 and parsed not in ids:
             ids.append(parsed)
     return ids
+
+
+def filter_superseded_memory_ids(
+    value: Any,
+    allowed_ids: Iterable[int] | None,
+) -> list[int]:
+    """仅保留真实出现在本次同作用域候选集中的正整数记忆 ID，防止模型幻觉或跨作用域误取代。"""
+    if allowed_ids is None:
+        return []
+    allowed_set = {
+        int(item)
+        for item in allowed_ids
+        if isinstance(item, int) and not isinstance(item, bool) and item > 0
+    }
+    if not allowed_set:
+        return []
+    return [mid for mid in normalize_memory_ids(value) if mid in allowed_set]
+
+
+def normalize_temporal_kind(value: Any) -> str:
+    """规范化 temporal_kind，未知或缺失时回退为 evergreen。"""
+    if not isinstance(value, str):
+        return "evergreen"
+    normalized = value.strip().lower()
+    if normalized in VALID_TEMPORAL_KINDS:
+        return normalized
+    return "evergreen"
+
+
+def normalize_valid_until(value: Any) -> str | None:
+    """规范化可选的 valid_until 日期字符串为 YYYY-MM-DD；非法值返回 None。"""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    match = _ISO_DATE_PREFIX_RE.match(stripped)
+    if not match:
+        return None
+    candidate = match.group(1)
+    try:
+        parsed = date.fromisoformat(candidate)
+    except ValueError:
+        return None
+    return parsed.isoformat()
+
+
+def resolve_temporal_ttl(
+    temporal_kind: Any,
+    valid_until: Any = None,
+    *,
+    reference_ts: float | None = None,
+) -> tuple[str, str | None, float | None]:
+    """解析 temporal_kind 与 valid_until，并计算对应的 expires_at（epoch 秒）。
+
+    规则：
+    - ``evergreen``: 永久保留，不设置 valid_until / expires_at。
+    - ``ephemeral_state``: 若未提供合法 valid_until，默认创建时间起 +14 天；
+      若提供了合法日期，则在当日 23:59:59 到期。
+    - ``plan_todo``: 若提供了合法 valid_until，保留归一化 ISO 日期，并额外给予
+      +3 天宽限期作为 expires_at；若未提供日期，则不强行过期。
+    """
+    kind = normalize_temporal_kind(temporal_kind)
+    normalized_date = normalize_valid_until(valid_until)
+    ref_ts = (
+        float(reference_ts)
+        if reference_ts is not None
+        and isinstance(reference_ts, (int, float))
+        and not isinstance(reference_ts, bool)
+        and math.isfinite(float(reference_ts))
+        else time.time()
+    )
+
+    if kind == "evergreen":
+        return "evergreen", None, None
+
+    if kind == "ephemeral_state":
+        if normalized_date is None:
+            expires_at = ref_ts + EPHEMERAL_DEFAULT_TTL_DAYS * 86400.0
+            default_date = datetime.fromtimestamp(expires_at).strftime("%Y-%m-%d")
+            return "ephemeral_state", default_date, expires_at
+        parsed_date = date.fromisoformat(normalized_date)
+        expires_at = datetime(
+            parsed_date.year, parsed_date.month, parsed_date.day, 23, 59, 59
+        ).timestamp()
+        return "ephemeral_state", normalized_date, expires_at
+
+    # plan_todo
+    if normalized_date is None:
+        return "plan_todo", None, None
+    parsed_date = date.fromisoformat(normalized_date)
+    grace_dt = datetime(
+        parsed_date.year, parsed_date.month, parsed_date.day, 23, 59, 59
+    ) + timedelta(days=PLAN_TODO_GRACE_DAYS)
+    return "plan_todo", normalized_date, grace_dt.timestamp()
 
 
 def ensure_list(value: Any) -> list[str]:
@@ -470,6 +623,32 @@ def build_storage_format(
     superseded_ids = structured_data.get("superseded_memory_ids")
     if superseded_ids:
         metadata["superseded_memory_ids"] = list(superseded_ids)
+
+    # 时效标签持久化：temporal_kind 始终写入，valid_until / expires_at 在非空时写入
+    if (
+        "expires_at" in structured_data
+        and structured_data.get("temporal_kind") in VALID_TEMPORAL_KINDS
+    ):
+        temporal_kind = str(structured_data["temporal_kind"])
+        valid_until = normalize_valid_until(structured_data.get("valid_until"))
+        raw_expires_at = structured_data.get("expires_at")
+        expires_at = (
+            float(raw_expires_at)
+            if raw_expires_at is not None
+            and not isinstance(raw_expires_at, bool)
+            and math.isfinite(float(raw_expires_at))
+            else None
+        )
+    else:
+        temporal_kind, valid_until, expires_at = resolve_temporal_ttl(
+            structured_data.get("temporal_kind"),
+            structured_data.get("valid_until"),
+        )
+    metadata["temporal_kind"] = temporal_kind
+    if valid_until is not None:
+        metadata["valid_until"] = valid_until
+    if expires_at is not None:
+        metadata["expires_at"] = expires_at
 
     if is_group_chat and "participants" in structured_data:
         metadata["participants"] = structured_data["participants"]

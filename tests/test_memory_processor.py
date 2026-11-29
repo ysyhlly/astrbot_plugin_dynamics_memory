@@ -308,6 +308,10 @@ async def test_superseded_memory_ids_are_normalized_into_metadata():
         messages=_make_messages(),
         is_group_chat=False,
         persona_id=None,
+        candidate_memories=[
+            {"id": 7, "content": "周五下午复盘"},
+            {"id": 9, "content": "复盘日程"},
+        ],
     )
 
     assert metadata["superseded_memory_ids"] == [7, 9]

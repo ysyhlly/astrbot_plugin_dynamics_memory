@@ -21,6 +21,28 @@ from ..core.utils.number_utils import safe_float
 # 3 倍足以让低 degree 邻居/入口挤进前 limit，不会放大成全表扫描。
 _EXPANSION_OVERFETCH = 3
 
+# 单节点扩展上限与全局超高连接度中心节点（hub）阈值默认值。
+DEFAULT_MAX_EDGES_PER_NODE = 64
+DEFAULT_MAX_ENTRIES_PER_NODE = 64
+DEFAULT_HUB_DEGREE_THRESHOLD = 500
+DEFAULT_HUB_CANONICAL_VALUES: frozenset[str] = frozenset({"bot", "我", "assistant"})
+
+
+def _normalize_hub_canonicals(
+    hub_canonical_values: frozenset[str]
+    | set[str]
+    | tuple[str, ...]
+    | list[str]
+    | None,
+) -> frozenset[str]:
+    if hub_canonical_values is None:
+        return DEFAULT_HUB_CANONICAL_VALUES
+    return frozenset(
+        str(val).strip().casefold()
+        for val in hub_canonical_values
+        if str(val or "").strip()
+    )
+
 
 class GraphStoreReadMixin:
     """GraphStore 的读取方法与图快照组装。"""
@@ -93,42 +115,117 @@ class GraphStoreReadMixin:
         """Weight multiplier for a node with the given active-edge degree."""
         return 1.0 / (1.0 + math.log1p(max(0, int(degree))))
 
+    async def _bounded_node_degree(
+        self,
+        db: aiosqlite.Connection,
+        node_id: int,
+        cap: int,
+    ) -> int:
+        """Count active incident edges for ``node_id``, stopping once ``cap`` is reached.
+
+        Uses ``idx_graph_edges_semantic`` (source) and ``idx_graph_edges_target``
+        (target, status) with ``LIMIT`` so ultra-hubs with thousands of edges
+        never scan more than ``cap`` rows.
+        """
+        bound = max(1, int(cap))
+        src_cur = await db.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1 FROM graph_edges
+                WHERE source_node_id = ? AND status = 'active'
+                LIMIT ?
+            )
+            """,
+            (node_id, bound),
+        )
+        src_row = await src_cur.fetchone()
+        src_deg = int(src_row[0]) if src_row else 0
+        if src_deg >= bound:
+            return bound
+        remaining = bound - src_deg
+        tgt_cur = await db.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1 FROM graph_edges
+                WHERE target_node_id = ? AND status = 'active'
+                LIMIT ?
+            )
+            """,
+            (node_id, remaining),
+        )
+        tgt_row = await tgt_cur.fetchone()
+        tgt_deg = int(tgt_row[0]) if tgt_row else 0
+        return src_deg + tgt_deg
+
+    async def _inspect_nodes_for_expansion(
+        self,
+        db: aiosqlite.Connection,
+        node_ids: list[int],
+        *,
+        hub_degree_threshold: int = DEFAULT_HUB_DEGREE_THRESHOLD,
+        hub_canonical_values: frozenset[str] = DEFAULT_HUB_CANONICAL_VALUES,
+    ) -> tuple[dict[int, int], set[int]]:
+        """Return ``(bounded_degrees, ultra_hub_ids)`` for ``node_ids``.
+
+        A node is classified as an ultra-hub if its normalized ``canonical_value``
+        is in ``hub_canonical_values`` OR its active-edge degree strictly exceeds
+        ``hub_degree_threshold``. Canonical hubs are detected via PK lookup alone
+        with zero edge scans.
+        """
+        unique_ids = sorted({int(node_id) for node_id in node_ids})
+        if not unique_ids:
+            return {}, set()
+
+        threshold = max(1, int(hub_degree_threshold))
+        degree_cap = threshold + 1
+        batch_size = max(1, int(getattr(self, "_SQLITE_BATCH_SIZE", 500)))
+        canonicals: dict[int, str] = {}
+        for start in range(0, len(unique_ids), batch_size):
+            chunk = unique_ids[start : start + batch_size]
+            placeholders = ",".join("?" * len(chunk))
+            cur = await db.execute(
+                f"SELECT id, canonical_value FROM graph_nodes WHERE id IN ({placeholders})",
+                chunk,
+            )
+            for row in await cur.fetchall():
+                canonicals[int(row[0])] = str(row[1] or "").strip().casefold()
+
+        degrees: dict[int, int] = {}
+        ultra_hub_ids: set[int] = set()
+        for node_id in unique_ids:
+            if canonicals.get(node_id, "") in hub_canonical_values:
+                ultra_hub_ids.add(node_id)
+                degrees[node_id] = degree_cap
+                continue
+            deg = await self._bounded_node_degree(db, node_id, degree_cap)
+            degrees[node_id] = deg
+            if deg > threshold:
+                ultra_hub_ids.add(node_id)
+        return degrees, ultra_hub_ids
+
     async def _node_hub_factors(
-        self, db: aiosqlite.Connection, node_ids: list[int]
+        self,
+        db: aiosqlite.Connection,
+        node_ids: list[int],
+        *,
+        degrees: dict[int, int] | None = None,
+        hub_degree_threshold: int = DEFAULT_HUB_DEGREE_THRESHOLD,
     ) -> dict[int, float]:
         """Return normalized ``1/(1+log1p(degree))`` factors for expansion nodes.
 
-        Degrees are computed from active edges so hub nodes (high degree) expand
-        with a lower weight than specific leaf nodes. Factors are normalized by
-        the maximum so the most specific node keeps weight 1.0 and results stay
-        in the same score range as before.
-
-        Args:
-            db: Open read connection.
-            node_ids: Nodes being expanded from.
-
-        Returns:
-            Mapping ``node_id -> factor`` in ``(0, 1]``; missing nodes mean degree 0.
+        Degrees are computed with a bounded per-node active-edge probe so hub
+        nodes expand with a lower weight than specific leaf nodes without
+        triggering full-edge-table scans.
         """
         unique_ids = sorted({int(node_id) for node_id in node_ids})
         if not unique_ids:
             return {}
-        placeholders = ",".join("?" * len(unique_ids))
-        cursor = await db.execute(
-            f"""
-            SELECT node_id, COUNT(*) AS degree
-            FROM (
-                SELECT source_node_id AS node_id FROM graph_edges
-                WHERE status = 'active' AND source_node_id IN ({placeholders})
-                UNION ALL
-                SELECT target_node_id AS node_id FROM graph_edges
-                WHERE status = 'active' AND target_node_id IN ({placeholders})
-            )
-            GROUP BY node_id
-            """,
-            (*unique_ids, *unique_ids),
-        )
-        degrees = {int(row[0]): int(row[1]) for row in await cursor.fetchall()}
+        if degrees is None:
+            cap = max(1, int(hub_degree_threshold)) + 1
+            degrees = {
+                node_id: await self._bounded_node_degree(db, node_id, cap)
+                for node_id in unique_ids
+            }
         raw = {
             node_id: self._hub_penalty(degrees.get(node_id, 0))
             for node_id in unique_ids
@@ -382,87 +479,149 @@ class GraphStoreReadMixin:
     ) -> list[dict[str, Any]]:
         """Find graph nodes whose canonical values overlap query tokens.
 
-        Uses trigram FTS5 for ``>=3``-char tokens and B-tree prefix range scans on
-        ``idx_graph_nodes_canonical`` for short (1-2 char) tokens, avoiding full-table
-        ``LIKE '%xx%'`` scans. Archived-document exclusion uses correlated indexed
-        ``NOT EXISTS`` instead of nested ``NOT IN (SELECT ... JOIN ...)``.
+        Separates trigram-FTS5 lookups (``>=3`` chars) from short-token lookups
+        (prefix range scan on ``idx_graph_nodes_canonical`` first, falling back
+        to a covering-index ``LIKE`` probe only when needed), then validates
+        active-document status on the bounded candidate set with short-circuit
+        ``EXISTS`` instead of scanning all entries of hub nodes.
         """
         normalized_tokens = list(dict.fromkeys(str(token).strip() for token in tokens))
         normalized_tokens = [token for token in normalized_tokens if token]
         if not normalized_tokens:
             return []
 
+        limit = max(1, int(limit))
+        cand_limit = max(limit * _EXPANSION_OVERFETCH, 48)
         ownership, ownership_params = adapter_sql("ge.metadata")
-        node_filters: list[str] = []
-        if ownership_params:
-            node_filters.append(
-                "EXISTS (SELECT 1 FROM graph_entry_nodes gen "
-                "JOIN graph_entries ge ON ge.id=gen.entry_id "
-                f"WHERE gen.node_id = graph_nodes.id AND {ownership})"
-            )
         rows_by_id: dict[int, aiosqlite.Row] = {}
+
         async with self._read_connect() as db:
             db.row_factory = aiosqlite.Row
-            if await self._documents_table_exists(db):
-                # Indexed correlated probe via idx_graph_entry_nodes_node ->
-                # graph_entries(PK) -> documents(PK); avoids full subquery materialization.
-                node_filters.append(
-                    "NOT EXISTS ("
-                    "SELECT 1 FROM graph_entry_nodes gen "
-                    "JOIN graph_entries ge ON ge.id = gen.entry_id "
-                    "JOIN documents d_status ON d_status.id = ge.source_memory_id "
-                    "WHERE gen.node_id = graph_nodes.id "
-                    "AND json_valid(d_status.metadata) "
-                    "AND COALESCE(json_extract(d_status.metadata, '$.status'), 'active') <> 'active'"
-                    ")"
-                )
-            node_filter = " AND ".join(node_filters) if node_filters else "1"
-            for start in range(
-                0, len(normalized_tokens), self._NODE_TOKEN_QUERY_BATCH_SIZE
-            ):
-                batch = normalized_tokens[
-                    start : start + self._NODE_TOKEN_QUERY_BATCH_SIZE
-                ]
-                clauses: list[str] = []
-                params: list[Any] = []
-                for token in batch:
-                    if (
-                        self._node_fts_available
-                        and len(token) >= 3
-                        and "%" not in token
-                        and "_" not in token
-                    ):
-                        clauses.append(
-                            "id IN (SELECT rowid FROM livingmemory_graph_nodes_fts WHERE canonical_value LIKE ?)"
-                        )
-                        params.append(f"%{token}%")
-                    else:
+            has_docs = await self._documents_table_exists(db)
+
+            for token in normalized_tokens:
+                if (
+                    self._node_fts_available
+                    and len(token) >= 3
+                    and "%" not in token
+                    and "_" not in token
+                ):
+                    cursor = await db.execute(
+                        """
+                        SELECT gn.id, gn.node_key, gn.node_type, gn.node_value,
+                               gn.canonical_value, gn.metadata
+                        FROM livingmemory_graph_nodes_fts f
+                        JOIN graph_nodes gn ON gn.id = f.rowid
+                        WHERE f.canonical_value LIKE ?
+                        ORDER BY LENGTH(gn.canonical_value) ASC
+                        LIMIT ?
+                        """,
+                        (f"%{token}%", cand_limit),
+                    )
+                    for row in await cursor.fetchall():
+                        rows_by_id.setdefault(int(row["id"]), row)
+                else:
+                    lower_bound, upper_bound = self._prefix_range_bounds(token)
+                    prefix_cur = await db.execute(
+                        """
+                        SELECT id, node_key, node_type, node_value,
+                               canonical_value, metadata
+                        FROM graph_nodes
+                        WHERE canonical_value >= ? AND canonical_value < ?
+                        ORDER BY LENGTH(canonical_value) ASC
+                        LIMIT ?
+                        """,
+                        (lower_bound, upper_bound, cand_limit),
+                    )
+                    prefix_rows = await prefix_cur.fetchall()
+                    for row in prefix_rows:
+                        rows_by_id.setdefault(int(row["id"]), row)
+
+                    if len(prefix_rows) < limit:
                         escaped = (
-                            token.replace("\\", "\\\\")
+                            token.lower()
+                            .replace("\\", "\\\\")
                             .replace("%", "\\%")
                             .replace("_", "\\_")
                         )
-                        clauses.append("canonical_value LIKE ? ESCAPE '\\'")
-                        params.append(f"%{escaped}%")
-                cursor = await db.execute(
-                    f"""
-                    SELECT id, node_key, node_type, node_value, canonical_value, metadata
-                    FROM graph_nodes
-                    WHERE ({" OR ".join(clauses)}) AND {node_filter}
-                    ORDER BY LENGTH(canonical_value) ASC
-                    LIMIT ?
-                    """,
-                    (*params, *ownership_params, limit),
+                        sub_cur = await db.execute(
+                            """
+                            SELECT id FROM graph_nodes
+                            WHERE canonical_value LIKE ? ESCAPE '\\'
+                            ORDER BY LENGTH(canonical_value) ASC
+                            LIMIT ?
+                            """,
+                            (f"%{escaped}%", cand_limit),
+                        )
+                        sub_ids = [
+                            int(r[0])
+                            for r in await sub_cur.fetchall()
+                            if int(r[0]) not in rows_by_id
+                        ]
+                        if sub_ids:
+                            ph = ",".join("?" * len(sub_ids))
+                            full_cur = await db.execute(
+                                f"""
+                                SELECT id, node_key, node_type, node_value,
+                                       canonical_value, metadata
+                                FROM graph_nodes
+                                WHERE id IN ({ph})
+                                """,
+                                sub_ids,
+                            )
+                            for row in await full_cur.fetchall():
+                                rows_by_id.setdefault(int(row["id"]), row)
+
+            if not rows_by_id:
+                return []
+
+            ranked_candidates = sorted(
+                rows_by_id.values(),
+                key=lambda row: (len(str(row["canonical_value"])), int(row["id"])),
+            )[:cand_limit]
+
+            if ownership_params or has_docs:
+                cand_ids = [int(row["id"]) for row in ranked_candidates]
+                cand_ph = ",".join("?" * len(cand_ids))
+                filter_clauses: list[str] = [f"gn.id IN ({cand_ph})"]
+                filter_params: list[Any] = list(cand_ids)
+                if ownership_params:
+                    filter_clauses.append(
+                        "EXISTS ("
+                        "SELECT 1 FROM graph_entry_nodes gen "
+                        "JOIN graph_entries ge ON ge.id = gen.entry_id "
+                        f"WHERE gen.node_id = gn.id AND {ownership}"
+                        ")"
+                    )
+                    filter_params.extend(ownership_params)
+                if has_docs:
+                    # Short-circuit EXISTS: keep node if it has at least one active
+                    # (or host-doc-less) entry, or has no entry links at all.
+                    filter_clauses.append(
+                        "("
+                        "EXISTS ("
+                        "SELECT 1 FROM graph_entry_nodes gen "
+                        "JOIN graph_entries ge ON ge.id = gen.entry_id "
+                        "LEFT JOIN documents d_status ON d_status.id = ge.source_memory_id "
+                        "WHERE gen.node_id = gn.id "
+                        "AND (d_status.id IS NULL OR NOT json_valid(d_status.metadata) "
+                        "OR COALESCE(json_extract(d_status.metadata, '$.status'), 'active') = 'active')"
+                        ") "
+                        "OR NOT EXISTS ("
+                        "SELECT 1 FROM graph_entry_nodes gen WHERE gen.node_id = gn.id"
+                        ")"
+                        ")"
+                    )
+                valid_cur = await db.execute(
+                    f"SELECT gn.id FROM graph_nodes gn WHERE {' AND '.join(filter_clauses)}",
+                    filter_params,
                 )
-                batch_rows = await cursor.fetchall()
-                for row in batch_rows:
-                    rows_by_id.setdefault(int(row["id"]), row)
+                valid_ids = {int(row[0]) for row in await valid_cur.fetchall()}
+                ranked_candidates = [
+                    row for row in ranked_candidates if int(row["id"]) in valid_ids
+                ]
 
-        rows = sorted(
-            rows_by_id.values(),
-            key=lambda row: (len(str(row["canonical_value"])), int(row["id"])),
-        )[:limit]
-
+        rows = ranked_candidates[:limit]
         return [
             {
                 "id": int(row["id"]),
@@ -485,39 +644,50 @@ class GraphStoreReadMixin:
         interaction_type: str | tuple[str, ...] | None = None,
         source_session_id: str | None = None,
         excluded_session_ids: tuple[str, ...] | None = None,
+        *,
+        max_entries_per_node: int = DEFAULT_MAX_ENTRIES_PER_NODE,
+        hub_degree_threshold: int = DEFAULT_HUB_DEGREE_THRESHOLD,
+        hub_canonical_values: frozenset[str] | set[str] | tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
-        """Expand one hop from matched nodes to their linked entries."""
+        """Expand one hop from matched nodes to their linked entries with per-node caps."""
         if not node_ids:
             return []
 
-        placeholders = ",".join("?" * len(node_ids))
-        filters: list[str] = []
-        params: list[Any] = list(node_ids)
+        unique_node_ids = sorted({int(nid) for nid in node_ids})
+        entry_cap = max(1, int(max_entries_per_node))
+        hub_canonicals = _normalize_hub_canonicals(hub_canonical_values)
+
+        base_filters: list[str] = []
+        base_params: list[Any] = []
 
         if session_id is not None:
-            filters.append("ge.session_id = ?")
-            params.append(session_id)
+            base_filters.append("ge.session_id = ?")
+            base_params.append(session_id)
         if persona_id is not None:
-            filters.append("ge.persona_id = ?")
-            params.append(persona_id)
+            base_filters.append("ge.persona_id = ?")
+            base_params.append(persona_id)
         if source_platform:
             prefix = source_platform.casefold() + ":groupmessage:"
-            filters.append("substr(lower(ge.session_id), 1, length(?)) = ?")
-            params.extend([prefix, prefix])
+            base_filters.append("substr(lower(ge.session_id), 1, length(?)) = ?")
+            base_params.extend([prefix, prefix])
         if excluded_session_ids:
             excl = tuple(excluded_session_ids)
             excl_placeholders = ",".join("?" for _ in excl)
-            filters.append(f"COALESCE(ge.session_id, '') NOT IN ({excl_placeholders})")
-            params.extend(excl)
+            base_filters.append(
+                f"COALESCE(ge.session_id, '') NOT IN ({excl_placeholders})"
+            )
+            base_params.extend(excl)
         doc_filter, doc_params, impossible = self._build_document_policy_filter(
             interaction_type, source_session_id, excluded_session_ids
         )
         if impossible:
             return []
         if doc_filter:
-            filters.append(doc_filter)
-            params.extend(doc_params)
-        where_clause = f"AND {' AND '.join(filters)}" if filters else ""
+            base_filters.append(doc_filter)
+            base_params.extend(doc_params)
+
+        aggregated_rows: dict[int, dict[str, Any]] = {}
+        linked_by_entry: dict[int, set[int]] = {}
 
         async with self._read_connect() as db:
             db.row_factory = aiosqlite.Row
@@ -527,56 +697,76 @@ class GraphStoreReadMixin:
                 if has_docs
                 else ""
             )
+            filters = list(base_filters)
             if has_docs:
                 filters.append(
                     "(d_status.id IS NULL OR NOT json_valid(d_status.metadata) "
                     "OR COALESCE(json_extract(d_status.metadata, '$.status'), 'active') = 'active')"
                 )
             where_clause = f"AND {' AND '.join(filters)}" if filters else ""
-            factors = await self._node_hub_factors(db, node_ids)
-            cursor = await db.execute(
-                f"""
+
+            degrees, ultra_hub_ids = await self._inspect_nodes_for_expansion(
+                db,
+                unique_node_ids,
+                hub_degree_threshold=hub_degree_threshold,
+                hub_canonical_values=hub_canonicals,
+            )
+            non_hub_ids = [nid for nid in unique_node_ids if nid not in ultra_hub_ids]
+            all_ultra_hubs = not non_hub_ids
+            expand_ids = non_hub_ids if non_hub_ids else unique_node_ids
+            per_node_limit = (
+                min(entry_cap, max(1, limit) * _EXPANSION_OVERFETCH)
+                if all_ultra_hubs
+                else entry_cap
+            )
+            factors = await self._node_hub_factors(
+                db,
+                expand_ids,
+                degrees=degrees,
+                hub_degree_threshold=hub_degree_threshold,
+            )
+            if all_ultra_hubs:
+                factors = {nid: factor * 0.1 for nid, factor in factors.items()}
+
+            sql = f"""
                 SELECT ge.id, ge.source_memory_id, ge.content, ge.metadata,
-                       ge.entry_type, ge.relation_type,
-                       COUNT(DISTINCT gen.node_id) AS hit_count,
-                       GROUP_CONCAT(DISTINCT gen.node_id) AS linked_node_ids
+                       ge.entry_type, ge.relation_type
                 FROM graph_entry_nodes gen
                 JOIN graph_entries ge ON ge.id = gen.entry_id
                 {doc_join}
-                WHERE gen.node_id IN ({placeholders}) {where_clause}
-                GROUP BY ge.id
-                ORDER BY hit_count DESC, ge.id DESC
+                WHERE gen.node_id = ? {where_clause}
+                ORDER BY ge.id DESC
                 LIMIT ?
-                """,
-                (*params, max(1, limit) * _EXPANSION_OVERFETCH),
-            )
-            rows = await cursor.fetchall()
+            """
+            for nid in expand_ids:
+                cursor = await db.execute(sql, (nid, *base_params, per_node_limit))
+                for row in await cursor.fetchall():
+                    entry_id = int(row["id"])
+                    if entry_id not in aggregated_rows:
+                        aggregated_rows[entry_id] = {
+                            "entry_id": entry_id,
+                            "source_memory_id": int(row["source_memory_id"]),
+                            "content": row["content"],
+                            "metadata": safe_json_dict(row["metadata"]),
+                            "entry_type": row["entry_type"],
+                            "relation_type": row["relation_type"],
+                        }
+                    linked_by_entry.setdefault(entry_id, set()).add(nid)
 
         hits: list[dict[str, Any]] = []
-        for row in rows:
-            metadata = safe_json_dict(row["metadata"])
-            linked_node_ids = [
-                int(value)
-                for value in str(row["linked_node_ids"] or "").split(",")
-                if value
-            ]
-            # 从低 degree 节点扩展出来的入口权重更高；hub 节点命中多但信息泛，
-            # 用最大因子（最具体的那条路径）避免多路径命中被过度惩罚。
+        for entry_id, payload in aggregated_rows.items():
+            linked_node_ids = linked_by_entry.get(entry_id, set())
+            hit_count = len(linked_node_ids)
             penalty = max(
                 (factors.get(node_id, 1.0) for node_id in linked_node_ids),
                 default=1.0,
             )
-            base_score = min(1.0, 0.35 + 0.15 * int(row["hit_count"]))
+            base_score = min(1.0, 0.35 + 0.15 * hit_count)
             hits.append(
                 {
-                    "entry_id": int(row["id"]),
-                    "source_memory_id": int(row["source_memory_id"]),
-                    "content": row["content"],
-                    "metadata": metadata,
-                    "entry_type": row["entry_type"],
-                    "relation_type": row["relation_type"],
+                    **payload,
                     "score": min(1.0, base_score * penalty),
-                    "hit_count": int(row["hit_count"]),
+                    "hit_count": hit_count,
                     "hub_penalty": round(penalty, 4),
                 }
             )
@@ -587,14 +777,25 @@ class GraphStoreReadMixin:
         self,
         node_ids: list[int],
         limit: int,
+        *,
+        max_edges_per_node: int = DEFAULT_MAX_EDGES_PER_NODE,
+        hub_degree_threshold: int = DEFAULT_HUB_DEGREE_THRESHOLD,
+        hub_canonical_values: frozenset[str] | set[str] | tuple[str, ...] | None = None,
     ) -> list[int]:
-        """Return graph nodes adjacent to the given nodes through active edges."""
+        """Return graph nodes adjacent to ``node_ids`` through active edges.
+
+        Skips global ultra-hub seed and neighbor nodes (matching
+        ``hub_canonical_values`` or having active degree ``> hub_degree_threshold``)
+        and caps each seed node's edge expansion to the top ``max_edges_per_node``
+        active edges ordered by ``weight DESC, updated_at DESC``.
+        """
         if not node_ids:
             return []
 
         normalized_ids = sorted({int(item) for item in node_ids})
-        placeholders = ",".join("?" * len(normalized_ids))
-        limit = max(1, min(limit, 500))
+        limit = max(1, min(int(limit), 500))
+        edge_cap = max(1, int(max_edges_per_node))
+        hub_canonicals = _normalize_hub_canonicals(hub_canonical_values)
 
         ownership, ownership_params = adapter_sql("metadata")
         owner_filter = (
@@ -602,45 +803,100 @@ class GraphStoreReadMixin:
             if ownership_params
             else ""
         )
+        seed_set = set(normalized_ids)
+        seed_placeholders = ",".join("?" * len(normalized_ids))
+
         async with self._read_connect() as db:
-            cursor = await db.execute(
-                f"""
-                SELECT neighbor_id, SUM(edge_weight) AS total_weight
+            _, ultra_hub_seeds = await self._inspect_nodes_for_expansion(
+                db,
+                normalized_ids,
+                hub_degree_threshold=hub_degree_threshold,
+                hub_canonical_values=hub_canonicals,
+            )
+            expand_seed_ids = [
+                nid for nid in normalized_ids if nid not in ultra_hub_seeds
+            ]
+            if not expand_seed_ids:
+                return []
+
+            neighbor_totals: dict[int, float] = {}
+            per_seed_sql = f"""
+                SELECT neighbor_id, edge_weight
                 FROM (
-                    SELECT target_node_id AS neighbor_id, weight AS edge_weight
+                    SELECT target_node_id AS neighbor_id,
+                           weight AS edge_weight,
+                           updated_at AS edge_updated_at
                     FROM graph_edges
-                    WHERE source_node_id IN ({placeholders})
+                    WHERE source_node_id = ?
                       AND status = 'active' {owner_filter}
                     UNION ALL
-                    SELECT source_node_id AS neighbor_id, weight AS edge_weight
+                    SELECT source_node_id AS neighbor_id,
+                           weight AS edge_weight,
+                           updated_at AS edge_updated_at
                     FROM graph_edges
-                    WHERE target_node_id IN ({placeholders})
+                    WHERE target_node_id = ?
                       AND status = 'active' {owner_filter}
                 )
-                WHERE neighbor_id NOT IN ({placeholders})
-                GROUP BY neighbor_id
-                ORDER BY total_weight DESC, neighbor_id ASC
+                WHERE neighbor_id NOT IN ({seed_placeholders})
+                ORDER BY edge_weight DESC, edge_updated_at DESC
                 LIMIT ?
-                """,
-                (
-                    *normalized_ids,
-                    *ownership_params,
-                    *normalized_ids,
-                    *ownership_params,
-                    *normalized_ids,
-                    max(1, limit) * _EXPANSION_OVERFETCH,
-                ),
+            """
+            for seed_id in expand_seed_ids:
+                cursor = await db.execute(
+                    per_seed_sql,
+                    (
+                        seed_id,
+                        *ownership_params,
+                        seed_id,
+                        *ownership_params,
+                        *normalized_ids,
+                        edge_cap,
+                    ),
+                )
+                for row in await cursor.fetchall():
+                    nid = int(row[0])
+                    if nid in seed_set:
+                        continue
+                    neighbor_totals[nid] = neighbor_totals.get(nid, 0.0) + float(
+                        row[1] or 0.0
+                    )
+
+            if not neighbor_totals:
+                return []
+
+            top_candidates = sorted(
+                neighbor_totals.items(),
+                key=lambda item: (-item[1], item[0]),
+            )[: max(1, limit) * _EXPANSION_OVERFETCH]
+            candidate_ids = [nid for nid, _ in top_candidates]
+
+            (
+                neighbor_degrees,
+                ultra_hub_neighbors,
+            ) = await self._inspect_nodes_for_expansion(
+                db,
+                candidate_ids,
+                hub_degree_threshold=hub_degree_threshold,
+                hub_canonical_values=hub_canonicals,
             )
-            rows = await cursor.fetchall()
-            factors = await self._node_hub_factors(db, [int(row[0]) for row in rows])
+            surviving = [
+                (nid, weight)
+                for nid, weight in top_candidates
+                if nid not in ultra_hub_neighbors
+            ]
+            if not surviving:
+                return []
+            factors = await self._node_hub_factors(
+                db,
+                [nid for nid, _ in surviving],
+                degrees=neighbor_degrees,
+                hub_degree_threshold=hub_degree_threshold,
+            )
 
         # 按“边权 × hub 惩罚”重排：邻居本身是 hub 时扩展噪声大，
-        # 让更具体的邻居优先进入 limit，避免 24 条扩展名额被 hub 占满。
+        # 让更具体的邻居优先进入 limit，避免扩展名额被 hub 占满。
         ranked = sorted(
-            (
-                (float(row[1] or 0.0) * factors.get(int(row[0]), 1.0), int(row[0]))
-                for row in rows
-            ),
+            ((weight * factors.get(nid, 1.0), nid) for nid, weight in surviving),
             key=lambda item: (-item[0], item[1]),
         )
         return [neighbor_id for _, neighbor_id in ranked[: max(1, limit)]]

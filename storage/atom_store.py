@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,7 @@ class AtomStore:
     """Persist memory atoms with FTS search support."""
 
     _SQLITE_BATCH_SIZE = 500
+    _READ_POOL_SIZE = 3
     # FTS 内容格式：raw=源文本原样（unicode61 会把连续中文当成单 token），
     # tokenized=与查询共用 TextProcessor 分词后的空格分隔文本。
     _FTS_FORMAT_RAW = "raw"
@@ -47,11 +49,16 @@ class AtomStore:
         text_processor: TextProcessor | None = None,
     ):
         self.db_path = db_path
-        # 召回链路每次查询都建连 + PRAGMA 会在并发下被 WAL 锁串行化；长生命
-        # 周期实例（MemoryEngine）复用一条只读连接，写路径仍按操作独立建连。
+        # 召回链路使用受控小型只读 WAL 连接池（默认 3 条），避免多作用域并发
+        # 召回被单把读锁串行化，同时控制内存占用；写路径仍按操作独立建连。
         self._cache_reads = cache_reads
         # 写入与查询共用同一分词器，中文整句才能命中分词后的原子内容。
         self._text_processor = text_processor
+        self._read_pool: list[aiosqlite.Connection] = []
+        self._read_semaphore: asyncio.Semaphore | None = None
+        self._read_pool_closed: bool = False
+        self._closing_tasks: set[asyncio.Task[Any]] = set()
+        # Backward-compat alias for callers/tests inspecting _read_conn.
         self._read_conn: aiosqlite.Connection | None = None
         self._read_lock: asyncio.Lock | None = None
         self._has_parent_documents: bool | None = None
@@ -83,6 +90,37 @@ class AtomStore:
             self._read_lock = asyncio.Lock()
         return self._read_lock
 
+    def _get_read_semaphore(self) -> asyncio.Semaphore:
+        if self._read_semaphore is None:
+            self._read_semaphore = asyncio.Semaphore(self._READ_POOL_SIZE)
+        return self._read_semaphore
+
+    @staticmethod
+    def _interrupt_conn_quietly(conn: aiosqlite.Connection) -> None:
+        try:
+            raw_conn = getattr(conn, "_conn", None)
+            interrupt = getattr(raw_conn, "interrupt", None)
+            if callable(interrupt):
+                interrupt()
+        except Exception:
+            pass
+
+    @staticmethod
+    async def _close_conn_quietly(conn: aiosqlite.Connection) -> None:
+        try:
+            await conn.close()
+        except Exception:
+            pass
+
+    def _schedule_close_conn(self, conn: aiosqlite.Connection) -> None:
+        self._interrupt_conn_quietly(conn)
+        try:
+            task = asyncio.create_task(self._close_conn_quietly(conn))
+        except RuntimeError:
+            return
+        self._closing_tasks.add(task)
+        task.add_done_callback(self._closing_tasks.discard)
+
     @asynccontextmanager
     async def _connect(self, *, discard: bool = False):
         db = await open_connection(self.db_path)
@@ -93,7 +131,7 @@ class AtomStore:
 
     @asynccontextmanager
     async def _read_connect(self):
-        """复用长期只读连接并加锁串行化；未开启缓存时按操作建连。"""
+        """Borrow a pooled read-only WAL connection for concurrent reads."""
         if not self._cache_reads:
             db = await open_connection(self.db_path, readonly=True)
             try:
@@ -102,19 +140,57 @@ class AtomStore:
             finally:
                 await db.close()
             return
-        async with self._get_read_lock():
-            if self._read_conn is None:
-                self._read_conn = await open_connection(self.db_path, readonly=True)
-                self._read_conn.row_factory = aiosqlite.Row
-            yield self._read_conn
+        self._read_pool_closed = False
+        sem = self._get_read_semaphore()
+        async with sem:
+            from_pool = bool(self._read_pool)
+            conn = (
+                self._read_pool.pop()
+                if from_pool
+                else await open_connection(self.db_path, readonly=True)
+            )
+            conn.row_factory = aiosqlite.Row
+            self._read_conn = conn
+            broken = False
+            cancelled = False
+            try:
+                if not from_pool:
+                    try:
+                        cur = await conn.execute("PRAGMA query_only = ON")
+                        await cur.close()
+                    except Exception:
+                        pass
+                yield conn
+            except BaseException as exc:
+                broken = True
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                raise
+            finally:
+                if (
+                    broken
+                    or self._read_pool_closed
+                    or len(self._read_pool) >= self._READ_POOL_SIZE
+                ):
+                    if cancelled:
+                        self._schedule_close_conn(conn)
+                    else:
+                        await self._close_conn_quietly(conn)
+                else:
+                    self._read_pool.append(conn)
+                self._read_conn = self._read_pool[-1] if self._read_pool else None
 
     async def close(self) -> None:
-        """关闭复用的只读连接（插件卸载 / 重新初始化前调用，幂等）。"""
-        async with self._get_read_lock():
-            if self._read_conn is not None:
-                await self._read_conn.close()
-                self._read_conn = None
-            self._has_parent_documents = None
+        """关闭复用的只读连接池（插件卸载 / 重新初始化前调用，幂等）。"""
+        self._read_pool_closed = True
+        conns = list(self._read_pool)
+        self._read_pool.clear()
+        self._read_conn = None
+        for conn in conns:
+            await self._close_conn_quietly(conn)
+        if self._closing_tasks:
+            pending = list(self._closing_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._has_parent_documents = None
 
     def _fts_format(self) -> str:
         if self._text_processor is None:
@@ -400,201 +476,120 @@ class AtomStore:
             rows = await cursor.fetchall()
         return [self._row_to_atom(row) for row in rows]
 
-    async def list_active_atoms(
-        self, *, include_expired: bool = False
-    ) -> list[MemoryAtom]:
-        """Return all active atoms ordered by id ASC (for batch vector indexing)."""
-        now = time.time()
-        conditions = ["status = 'active'"]
-        params: list[Any] = []
-        if not include_expired:
-            conditions.append("expires_at > ?")
-            params.append(now)
-        where_clause = " AND ".join(conditions)
-        async with self._read_connect() as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
-                f"SELECT * FROM memory_atoms WHERE {where_clause} ORDER BY id ASC",
-                params,
-            )
-            rows = await cursor.fetchall()
-        return [self._row_to_atom(row) for row in rows]
+    async def get_rows_by_parent_ids(
+        self, parent_memory_ids: Sequence[int]
+    ) -> dict[int, list[tuple[Any, ...]]]:
+        """Batch-fetch lightweight atom policy tuples using the read-only WAL pool.
 
-    async def get_by_ids_filtered(
-        self,
-        atom_ids: list[int],
+        Returns ``{parent_memory_id: [(id, parent_memory_id, content, status, expires_at), ...]}``
+        matching ``_agentic_atom_rows`` without blocking on the single write connection.
+        """
+        unique_ids = list(
+            dict.fromkeys(int(pid) for pid in parent_memory_ids if int(pid) > 0)
+        )
+        if not unique_ids:
+            return {}
+        grouped: dict[int, list[tuple[Any, ...]]] = {}
+        async with self._read_connect() as db:
+            for start in range(0, len(unique_ids), self._SQLITE_BATCH_SIZE):
+                chunk = unique_ids[start : start + self._SQLITE_BATCH_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = await db.execute(
+                    "SELECT id, parent_memory_id, content, status, expires_at "
+                    f"FROM memory_atoms WHERE parent_memory_id IN ({placeholders}) "
+                    "ORDER BY id ASC",
+                    chunk,
+                )
+                for row in await cursor.fetchall():
+                    tuple_row = (
+                        int(row[0]),
+                        int(row[1]),
+                        row[2],
+                        row[3],
+                        float(row[4]),
+                    )
+                    grouped.setdefault(tuple_row[1], []).append(tuple_row)
+        return grouped
+
+    @staticmethod
+    def _normalize_scope_ids(values: Sequence[str] | None) -> tuple[str, ...] | None:
+        if values is None:
+            return None
+        return tuple(
+            dict.fromkeys(str(v).strip() for v in values if str(v or "").strip())
+        )
+
+    @classmethod
+    def _build_scope_filters(
+        cls,
         *,
+        parent_metadata: str,
+        has_parent_documents: bool,
         session_id: str | None = None,
+        session_ids: Sequence[str] | None = None,
         persona_id: str | None = None,
-        include_expired: bool = False,
         interaction_type: str | tuple[str, ...] | None = None,
         source_platform: str | None = None,
         source_session_id: str | None = None,
+        source_session_ids: Sequence[str] | None = None,
         excluded_session_ids: tuple[str, ...] | None = None,
-    ) -> list[MemoryAtom]:
-        """Fetch active atoms by ID with the same scope/ownership filters as search_fts."""
-        unique_ids = list(dict.fromkeys(int(aid) for aid in atom_ids if int(aid) > 0))
-        if not unique_ids:
-            return []
+        require_active_parent: bool = True,
+    ) -> tuple[list[str], list[Any], bool]:
+        """Build shared SQL filter clauses/params for atom queries.
 
-        if self._has_parent_documents is None:
-            async with self._read_connect() as check_db:
-                cursor = await check_db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'"
-                )
-                self._has_parent_documents = await cursor.fetchone() is not None
-        has_parent_documents = self._has_parent_documents
-        parent_metadata = (
-            "CASE WHEN json_valid(d.metadata) THEN d.metadata ELSE '{}' END"
-            if has_parent_documents
-            else "CASE WHEN json_valid(ma.metadata) THEN ma.metadata ELSE '{}' END"
-        )
-        parent_join = (
-            "JOIN documents d ON d.id = ma.parent_memory_id"
-            if has_parent_documents
-            else ""
-        )
+        Returns ``(filters, params, impossible)``.
+        """
+        norm_session_ids = cls._normalize_scope_ids(session_ids)
+        norm_source_session_ids = cls._normalize_scope_ids(source_session_ids)
+        if (
+            norm_session_ids is not None
+            and not norm_session_ids
+            and not norm_source_session_ids
+        ) or (
+            norm_source_session_ids is not None
+            and not norm_source_session_ids
+            and not norm_session_ids
+        ):
+            return [], [], True
 
         allowed_types = normalize_interaction_types(interaction_type)
         if allowed_types is not None and not allowed_types:
-            return []
+            return [], [], True
 
-        base_filters: list[str] = []
-        base_params: list[Any] = []
-        if not include_expired:
-            base_filters.extend(["ma.status = 'active'", "ma.expires_at > ?"])
-            base_params.append(time.time())
-        if has_parent_documents:
-            base_filters.append(
+        filters: list[str] = []
+        params: list[Any] = []
+
+        if has_parent_documents and require_active_parent:
+            filters.append(
                 f"COALESCE(json_extract({parent_metadata}, '$.status'), 'active') = 'active'"
             )
         if session_id is not None:
-            base_filters.append("ma.session_id = ?")
-            base_params.append(session_id)
-        if persona_id is not None:
-            base_filters.append("ma.persona_id = ?")
-            base_params.append(persona_id)
-        if allowed_types is not None:
-            if len(allowed_types) == 1:
-                base_filters.append(
-                    f"json_extract({parent_metadata}, '$.interaction_type') = ?"
-                )
-                base_params.append(allowed_types[0])
-            else:
-                placeholders = ",".join("?" for _ in allowed_types)
-                base_filters.append(
-                    f"json_extract({parent_metadata}, '$.interaction_type') IN ({placeholders})"
-                )
-                base_params.extend(allowed_types)
-            if set(allowed_types).issubset({"group_chat", "unknown"}):
-                base_filters.append(
-                    f"COALESCE(json_extract({parent_metadata}, '$.memory_visibility'), '') != 'private'"
-                )
-        if source_session_id is not None:
-            base_filters.append(
-                f"json_extract({parent_metadata}, '$.source_session_id') = ?"
-            )
-            base_params.append(source_session_id)
-        if excluded_session_ids:
-            excl = tuple(excluded_session_ids)
-            placeholders = ",".join("?" for _ in excl)
-            base_filters.append(
-                f"COALESCE(json_extract({parent_metadata}, '$.session_id'), '') NOT IN ({placeholders})"
-            )
-            base_filters.append(
-                f"COALESCE(json_extract({parent_metadata}, '$.source_session_id'), '') NOT IN ({placeholders})"
-            )
-            base_params.extend(excl)
-            base_params.extend(excl)
-        if source_platform:
-            prefix = source_platform.casefold() + ":groupmessage:"
-            base_filters.append(
-                f"(lower(json_extract({parent_metadata}, '$.source_platform')) = ? "
-                f"OR substr(lower(json_extract({parent_metadata}, '$.source_session_id')), 1, length(?)) = ? "
-                f"OR substr(lower(json_extract({parent_metadata}, '$.session_id')), 1, length(?)) = ?)"
-            )
-            base_params.extend(
-                [source_platform.casefold(), prefix, prefix, prefix, prefix]
-            )
-        ownership, ownership_params = adapter_sql("ma.metadata")
-        base_filters.append(ownership)
-        base_params.extend(ownership_params)
-
-        atoms: list[MemoryAtom] = []
-        async with self._read_connect() as db:
-            db.row_factory = aiosqlite.Row
-            for start in range(0, len(unique_ids), self._SQLITE_BATCH_SIZE):
-                chunk = unique_ids[start : start + self._SQLITE_BATCH_SIZE]
-                id_placeholders = ",".join("?" for _ in chunk)
-                where_sql = f"ma.id IN ({id_placeholders})"
-                if base_filters:
-                    where_sql += " AND " + " AND ".join(base_filters)
-                cursor = await db.execute(
-                    f"SELECT ma.* FROM memory_atoms ma {parent_join} WHERE {where_sql}",
-                    (*chunk, *base_params),
-                )
-                rows = await cursor.fetchall()
-                atoms.extend(self._row_to_atom(row) for row in rows)
-        return atoms
-
-    async def search_fts(
-        self,
-        query: str,
-        limit: int = 20,
-        session_id: str | None = None,
-        persona_id: str | None = None,
-        include_expired: bool = False,
-        interaction_type: str | tuple[str, ...] | None = None,
-        source_platform: str | None = None,
-        source_session_id: str | None = None,
-        excluded_session_ids: tuple[str, ...] | None = None,
-    ) -> list[MemoryAtom]:
-        """Full-text search over atom content, returning time-scored results."""
-        if not query or not query.strip():
-            return []
-
-        # 与写入侧共用同一分词器：中文整句必须先切成词，否则 unicode61
-        # 会把整段中文当成一个 token，用户查询永远匹配不到。
-        tokens = await self._query_tokens(query)
-        if not tokens:
-            return []
-        escaped = [token.replace('"', '""') for token in tokens]
-        fts_query = " OR ".join(f'"{token}"' for token in escaped)
-
-        if self._has_parent_documents is None:
-            async with self._read_connect() as check_db:
-                cursor = await check_db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'"
-                )
-                self._has_parent_documents = await cursor.fetchone() is not None
-        has_parent_documents = self._has_parent_documents
-        parent_metadata = (
-            "CASE WHEN json_valid(d.metadata) THEN d.metadata ELSE '{}' END"
-            if has_parent_documents
-            else "CASE WHEN json_valid(ma.metadata) THEN ma.metadata ELSE '{}' END"
-        )
-        parent_join = (
-            "JOIN documents d ON d.id = ma.parent_memory_id"
-            if has_parent_documents
-            else ""
-        )
-
-        filters = (
-            ["ma.status = 'active'", "ma.expires_at > ?"] if not include_expired else []
-        )
-        params: list[Any] = [fts_query]
-        if not include_expired:
-            params.append(time.time())
-        if session_id is not None:
             filters.append("ma.session_id = ?")
             params.append(session_id)
+        if norm_session_ids and norm_source_session_ids:
+            s_ph = ",".join("?" for _ in norm_session_ids)
+            src_ph = ",".join("?" for _ in norm_source_session_ids)
+            filters.append(
+                f"(ma.session_id IN ({s_ph}) OR "
+                f"COALESCE(NULLIF(json_extract({parent_metadata}, '$.source_session_id'), ''), ma.session_id) IN ({src_ph}))"
+            )
+            params.extend(norm_session_ids)
+            params.extend(norm_source_session_ids)
+        elif norm_session_ids:
+            s_ph = ",".join("?" for _ in norm_session_ids)
+            filters.append(f"ma.session_id IN ({s_ph})")
+            params.extend(norm_session_ids)
+        elif norm_source_session_ids:
+            src_ph = ",".join("?" for _ in norm_source_session_ids)
+            filters.append(
+                f"COALESCE(NULLIF(json_extract({parent_metadata}, '$.source_session_id'), ''), ma.session_id) IN ({src_ph})"
+            )
+            params.extend(norm_source_session_ids)
+
         if persona_id is not None:
             filters.append("ma.persona_id = ?")
             params.append(persona_id)
-        allowed_types = normalize_interaction_types(interaction_type)
         if allowed_types is not None:
-            if not allowed_types:
-                return []
             if len(allowed_types) == 1:
                 filters.append(
                     f"json_extract({parent_metadata}, '$.interaction_type') = ?"
@@ -638,12 +633,183 @@ class AtomStore:
         ownership, ownership_params = adapter_sql("ma.metadata")
         filters.append(ownership)
         params.extend(ownership_params)
+        return filters, params, False
 
+    async def list_active_atoms(
+        self, *, include_expired: bool = False
+    ) -> list[MemoryAtom]:
+        """Return all active atoms ordered by id ASC (for batch vector indexing)."""
+        now = time.time()
+        conditions = ["status = 'active'"]
+        params: list[Any] = []
+        if not include_expired:
+            conditions.append("expires_at > ?")
+            params.append(now)
+        where_clause = " AND ".join(conditions)
+        async with self._read_connect() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                f"SELECT * FROM memory_atoms WHERE {where_clause} ORDER BY id ASC",
+                params,
+            )
+            rows = await cursor.fetchall()
+        return [self._row_to_atom(row) for row in rows]
+
+    async def get_by_ids_filtered(
+        self,
+        atom_ids: list[int],
+        *,
+        session_id: str | None = None,
+        session_ids: Sequence[str] | None = None,
+        persona_id: str | None = None,
+        include_expired: bool = False,
+        interaction_type: str | tuple[str, ...] | None = None,
+        source_platform: str | None = None,
+        source_session_id: str | None = None,
+        source_session_ids: Sequence[str] | None = None,
+        excluded_session_ids: tuple[str, ...] | None = None,
+    ) -> list[MemoryAtom]:
+        """Fetch active atoms by ID with PK lookup and full scope/ownership filters."""
+        unique_ids = list(dict.fromkeys(int(aid) for aid in atom_ids if int(aid) > 0))
+        if not unique_ids:
+            return []
+
+        if self._has_parent_documents is None:
+            async with self._read_connect() as check_db:
+                cursor = await check_db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'"
+                )
+                self._has_parent_documents = await cursor.fetchone() is not None
+        has_parent_documents = self._has_parent_documents
+        parent_metadata = (
+            "CASE WHEN json_valid(d.metadata) THEN d.metadata ELSE '{}' END"
+            if has_parent_documents
+            else "CASE WHEN json_valid(ma.metadata) THEN ma.metadata ELSE '{}' END"
+        )
+        parent_join = (
+            "JOIN documents d ON d.id = ma.parent_memory_id"
+            if has_parent_documents
+            else ""
+        )
+
+        scope_filters, scope_params, impossible = self._build_scope_filters(
+            parent_metadata=parent_metadata,
+            has_parent_documents=has_parent_documents,
+            session_id=session_id,
+            session_ids=session_ids,
+            persona_id=persona_id,
+            interaction_type=interaction_type,
+            source_platform=source_platform,
+            source_session_id=source_session_id,
+            source_session_ids=source_session_ids,
+            excluded_session_ids=excluded_session_ids,
+            require_active_parent=True,
+        )
+        if impossible:
+            return []
+
+        # Unary `+` on status/expires_at prevents SQLite from choosing
+        # idx_atoms_status_expires (full active-table scan) over INTEGER PRIMARY KEY
+        # lookup on `ma.id IN (...)`.
+        base_filters: list[str] = []
+        base_params: list[Any] = []
+        if not include_expired:
+            base_filters.extend(["+ma.status = 'active'", "+ma.expires_at > ?"])
+            base_params.append(time.time())
+        base_filters.extend(scope_filters)
+        base_params.extend(scope_params)
+
+        atoms: list[MemoryAtom] = []
+        async with self._read_connect() as db:
+            db.row_factory = aiosqlite.Row
+            for start in range(0, len(unique_ids), self._SQLITE_BATCH_SIZE):
+                chunk = unique_ids[start : start + self._SQLITE_BATCH_SIZE]
+                id_placeholders = ",".join("?" for _ in chunk)
+                where_sql = f"ma.id IN ({id_placeholders})"
+                if base_filters:
+                    where_sql += " AND " + " AND ".join(base_filters)
+                cursor = await db.execute(
+                    f"SELECT ma.* FROM memory_atoms ma {parent_join} WHERE {where_sql}",
+                    (*chunk, *base_params),
+                )
+                rows = await cursor.fetchall()
+                atoms.extend(self._row_to_atom(row) for row in rows)
+        return atoms
+
+    async def search_fts(
+        self,
+        query: str,
+        limit: int = 20,
+        session_id: str | None = None,
+        persona_id: str | None = None,
+        include_expired: bool = False,
+        interaction_type: str | tuple[str, ...] | None = None,
+        source_platform: str | None = None,
+        source_session_id: str | None = None,
+        excluded_session_ids: tuple[str, ...] | None = None,
+        *,
+        session_ids: Sequence[str] | None = None,
+        source_session_ids: Sequence[str] | None = None,
+    ) -> list[MemoryAtom]:
+        """Full-text search over atom content, returning time-scored results."""
+        if not query or not query.strip():
+            return []
+
+        # 与写入侧共用同一分词器：中文整句必须先切成词，否则 unicode61
+        # 会把整段中文当成一个 token，用户查询永远匹配不到。
+        tokens = await self._query_tokens(query)
+        if not tokens:
+            return []
+        escaped = [token.replace('"', '""') for token in tokens]
+        fts_query = " OR ".join(f'"{token}"' for token in escaped)
+
+        if self._has_parent_documents is None:
+            async with self._read_connect() as check_db:
+                cursor = await check_db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'"
+                )
+                self._has_parent_documents = await cursor.fetchone() is not None
+        has_parent_documents = self._has_parent_documents
+        parent_metadata = (
+            "CASE WHEN json_valid(d.metadata) THEN d.metadata ELSE '{}' END"
+            if has_parent_documents
+            else "CASE WHEN json_valid(ma.metadata) THEN ma.metadata ELSE '{}' END"
+        )
+        parent_join = (
+            "JOIN documents d ON d.id = ma.parent_memory_id"
+            if has_parent_documents
+            else ""
+        )
+
+        scope_filters, scope_params, impossible = self._build_scope_filters(
+            parent_metadata=parent_metadata,
+            has_parent_documents=has_parent_documents,
+            session_id=session_id,
+            session_ids=session_ids,
+            persona_id=persona_id,
+            interaction_type=interaction_type,
+            source_platform=source_platform,
+            source_session_id=source_session_id,
+            source_session_ids=source_session_ids,
+            excluded_session_ids=excluded_session_ids,
+            require_active_parent=True,
+        )
+        if impossible:
+            return []
+
+        filters: list[str] = []
+        params: list[Any] = [fts_query]
+        if not include_expired:
+            filters.extend(["+ma.status = 'active'", "+ma.expires_at > ?"])
+            params.append(time.time())
+        filters.extend(scope_filters)
+        params.extend(scope_params)
         where_clause = f"AND {' AND '.join(filters)}" if filters else ""
 
         async with self._read_connect() as db:
             db.row_factory = aiosqlite.Row
             # Try FTS first
+            fts_errored = False
             try:
                 cursor = await db.execute(
                     f"""
@@ -659,82 +825,43 @@ class AtomStore:
                 )
                 rows = await cursor.fetchall()
             except Exception:
+                fts_errored = True
                 rows = []
 
-            # Fallback to LIKE when FTS returns nothing
-            if not rows:
-                like_clauses = " OR ".join(["ma.content LIKE ?" for _ in tokens])
-                like_params_full: list[Any] = [f"%{t}%" for t in tokens]
-                status_filter = (
-                    "AND ma.status = 'active' AND ma.expires_at > ?"
-                    if not include_expired
-                    else ""
-                )
+            # Bounded LIKE fallback when FTS errors or finds no hits.
+            # Cap tokens to the top 4 longest terms and guide SQLite to use
+            # idx_atoms_scope_status when session filtering is active.
+            if not rows and (
+                fts_errored
+                or self._fts_format() == self._FTS_FORMAT_RAW
+                or session_id is not None
+                or bool(self._normalize_scope_ids(session_ids))
+            ):
+                like_tokens = sorted(dict.fromkeys(tokens), key=len, reverse=True)[:4]
+                like_clauses = " OR ".join(["ma.content LIKE ?" for _ in like_tokens])
+                like_filters: list[str] = [f"({like_clauses})"]
+                like_params_full: list[Any] = [f"%{t}%" for t in like_tokens]
                 if not include_expired:
-                    like_params_full.append(time.time())
-                session_filter = (
-                    "AND ma.session_id = ?" if session_id is not None else ""
-                )
-                persona_filter = (
-                    "AND ma.persona_id = ?" if persona_id is not None else ""
-                )
-                if session_id is not None:
-                    like_params_full.append(session_id)
-                if persona_id is not None:
-                    like_params_full.append(persona_id)
-                metadata_filters = []
-                if allowed_types is not None:
-                    if len(allowed_types) == 1:
-                        metadata_filters.append(
-                            f"json_extract({parent_metadata}, '$.interaction_type') = ?"
+                    if session_id is not None or bool(
+                        self._normalize_scope_ids(session_ids)
+                    ):
+                        # Keep ma.status indexed with ma.session_id via idx_atoms_scope_status
+                        like_filters.extend(
+                            ["ma.status = 'active'", "+ma.expires_at > ?"]
                         )
-                        like_params_full.append(allowed_types[0])
                     else:
-                        placeholders = ",".join("?" for _ in allowed_types)
-                        metadata_filters.append(
-                            f"json_extract({parent_metadata}, '$.interaction_type') IN ({placeholders})"
+                        like_filters.extend(
+                            ["ma.status = 'active'", "ma.expires_at > ?"]
                         )
-                        like_params_full.extend(allowed_types)
-                    if set(allowed_types).issubset({"group_chat", "unknown"}):
-                        metadata_filters.append(
-                            f"COALESCE(json_extract({parent_metadata}, '$.memory_visibility'), '') != 'private'"
-                        )
-                if source_session_id is not None:
-                    metadata_filters.append(
-                        f"json_extract({parent_metadata}, '$.source_session_id') = ?"
-                    )
-                    like_params_full.append(source_session_id)
-                if excluded_session_ids:
-                    excl = tuple(excluded_session_ids)
-                    placeholders = ",".join("?" for _ in excl)
-                    metadata_filters.append(
-                        f"COALESCE(json_extract({parent_metadata}, '$.session_id'), '') NOT IN ({placeholders})"
-                    )
-                    metadata_filters.append(
-                        f"COALESCE(json_extract({parent_metadata}, '$.source_session_id'), '') NOT IN ({placeholders})"
-                    )
-                    like_params_full.extend(excl)
-                    like_params_full.extend(excl)
-                if source_platform:
-                    prefix = source_platform.casefold() + ":groupmessage:"
-                    metadata_filters.append(
-                        f"(lower(json_extract({parent_metadata}, '$.source_platform')) = ? "
-                        f"OR substr(lower(json_extract({parent_metadata}, '$.source_session_id')), 1, length(?)) = ? "
-                        f"OR substr(lower(json_extract({parent_metadata}, '$.session_id')), 1, length(?)) = ?)"
-                    )
-                    like_params_full.extend(
-                        [source_platform.casefold(), prefix, prefix, prefix, prefix]
-                    )
-                like_params_full.extend(ownership_params)
-                metadata_filter = (
-                    "AND " + " AND ".join(metadata_filters) if metadata_filters else ""
-                )
+                    like_params_full.append(time.time())
+                like_filters.extend(scope_filters)
+                like_params_full.extend(scope_params)
                 cursor = await db.execute(
                     f"""
                     SELECT ma.*, 0.5 AS bm25_score
                     FROM memory_atoms ma
                     {parent_join}
-                    WHERE ({like_clauses}) {status_filter} {session_filter} {persona_filter} {metadata_filter} AND {ownership}
+                    WHERE {" AND ".join(like_filters)}
                     ORDER BY ma.id DESC
                     LIMIT ?
                     """,

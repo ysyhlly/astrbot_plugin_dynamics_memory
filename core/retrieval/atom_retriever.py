@@ -12,6 +12,7 @@ from astrbot.api import logger
 
 from ...storage.atom_store import AtomStore
 from .atom_vector_retriever import AtomVectorResult, AtomVectorRetriever
+from .vector_search import get_cached_embedding
 
 
 @dataclass(slots=True)
@@ -146,6 +147,168 @@ class AtomRetriever:
         self.config = config or {}
         self.atom_vector_retriever = atom_vector_retriever
 
+    @staticmethod
+    def _normalize_id_sequence(values: Sequence[str] | None) -> tuple[str, ...] | None:
+        if values is None:
+            return None
+        return tuple(
+            dict.fromkeys(str(v).strip() for v in values if str(v or "").strip())
+        )
+
+    async def _search_vector_bounded(
+        self,
+        query: str,
+        k: int,
+        *,
+        session_id: str | None = None,
+        session_ids: tuple[str, ...] | None = None,
+        persona_id: str | None = None,
+        interaction_type: str | tuple[str, ...] | None = None,
+        source_platform: str | None = None,
+        source_session_id: str | None = None,
+        source_session_ids: tuple[str, ...] | None = None,
+        excluded_session_ids: tuple[str, ...] | None = None,
+    ) -> list[AtomVectorResult]:
+        """Bounded 1-to-2 pass FAISS atom search avoiding 7x doubling / re-query storms.
+
+        Tracks every checked atom ID (matched AND rejected) so no ID is ever queried
+        twice in SQLite, caps ``fetch_k`` to ``atom_vector_max_fetch_k`` (default 1024),
+        and passes multi-group ``session_ids`` / ``source_session_ids`` directly to
+        ``AtomStore.get_by_ids_filtered``. Falls back to ``atom_vector_retriever.search``
+        for custom/mock retrievers that do not expose an internal FAISS storage.
+        """
+        vec_ret = self.atom_vector_retriever
+        if vec_ret is None or k <= 0:
+            return []
+
+        storage = getattr(vec_ret, "_storage", None)
+        index = getattr(storage, "index", None) if storage is not None else None
+        emb_provider = getattr(vec_ret, "embedding_provider", None)
+        total = int(getattr(vec_ret, "ntotal", 0) or 0)
+        if index is None or emb_provider is None or total <= 0:
+            # Custom or mock AtomVectorRetriever double
+            fallback_kwargs: dict[str, Any] = {
+                "session_id": session_id,
+                "persona_id": persona_id,
+                "interaction_type": interaction_type,
+                "source_platform": source_platform,
+                "source_session_id": source_session_id,
+            }
+            if excluded_session_ids:
+                fallback_kwargs["excluded_session_ids"] = tuple(excluded_session_ids)
+            return await vec_ret.search(query=query, k=k, **fallback_kwargs)
+
+        import time as _time
+
+        import numpy as np
+
+        from ..faiss_async_persist import get_async_persister
+
+        embedding = await get_cached_embedding(emb_provider, query)
+        vec = np.asarray(embedding, dtype=np.float32).ravel()
+        dim = int(getattr(vec_ret, "dimension", vec.size) or vec.size)
+        if vec.size != dim or not np.isfinite(vec).all():
+            return []
+        norm = float(np.linalg.norm(vec))
+        if norm > 1e-12:
+            vec = (vec / norm).astype(np.float32, copy=False)
+
+        max_fetch_cap = max(
+            256, int(self.config.get("atom_vector_max_fetch_k", 1024) or 1024)
+        )
+        max_fetch = min(total, max_fetch_cap)
+        has_filters = any(
+            v is not None
+            for v in (
+                session_id,
+                session_ids,
+                persona_id,
+                interaction_type,
+                source_platform,
+                source_session_id,
+                source_session_ids,
+                excluded_session_ids,
+            )
+        )
+        first_k = min(
+            max_fetch, max(k * (6 if has_filters else 2), 256 if has_filters else k)
+        )
+        persister = getattr(vec_ret, "_persister", None) or get_async_persister(storage)
+
+        checked_ids: set[int] = set()
+        fetched_atoms: dict[int, Any] = {}
+        fetch_steps = [first_k]
+        if has_filters and first_k < max_fetch:
+            fetch_steps.append(max_fetch)
+
+        results: list[AtomVectorResult] = []
+        min_early_stop = min(k, 8)
+        for step_idx, fetch_k in enumerate(fetch_steps):
+            if persister is not None:
+                distances, indices = await persister.search(vec, fetch_k)
+            else:
+                distances, indices = await asyncio.to_thread(
+                    index.search, vec.reshape(1, -1), fetch_k
+                )
+            ids = [int(i) for i in indices[0] if int(i) > 0]
+            if not ids:
+                return []
+
+            new_ids = [aid for aid in ids if aid not in checked_ids]
+            if new_ids:
+                checked_ids.update(new_ids)
+                filter_kwargs: dict[str, Any] = {
+                    "session_id": session_id,
+                    "persona_id": persona_id,
+                    "include_expired": False,
+                    "interaction_type": interaction_type,
+                    "source_platform": source_platform,
+                    "source_session_id": source_session_id,
+                    "excluded_session_ids": excluded_session_ids,
+                }
+                if session_ids is not None:
+                    filter_kwargs["session_ids"] = session_ids
+                if source_session_ids is not None:
+                    filter_kwargs["source_session_ids"] = source_session_ids
+                try:
+                    matched = await self.atom_store.get_by_ids_filtered(
+                        new_ids, **filter_kwargs
+                    )
+                except TypeError:
+                    filter_kwargs.pop("session_ids", None)
+                    filter_kwargs.pop("source_session_ids", None)
+                    matched = await self.atom_store.get_by_ids_filtered(
+                        new_ids, **filter_kwargs
+                    )
+                for atom in matched:
+                    fetched_atoms[int(atom.atom_id)] = atom
+
+            results = []
+            seen: set[int] = set()
+            now = _time.time()
+            for dist, raw_id in zip(distances[0], indices[0]):
+                atom_id = int(raw_id)
+                if atom_id <= 0 or atom_id in seen:
+                    continue
+                atom = fetched_atoms.get(atom_id)
+                if atom is None:
+                    continue
+                seen.add(atom_id)
+                sim = max(0.0, min(1.0, 1.0 - float(dist) / 2.0))
+                atom.metadata["vector_score"] = sim
+                atom.metadata["temporal_score"] = atom.compute_temporal_score(now)
+                results.append(AtomVectorResult(atom=atom, similarity=sim))
+                if len(results) >= k:
+                    return results
+
+            if (
+                len(results) >= min_early_stop
+                or len(ids) < fetch_k
+                or step_idx + 1 >= len(fetch_steps)
+            ):
+                return results
+        return results
+
     async def search(
         self,
         query: str,
@@ -159,13 +322,28 @@ class AtomRetriever:
         diagnostics: dict[str, Any] | None = None,
         excluded_session_ids: tuple[str, ...] | None = None,
         *,
+        session_ids: Sequence[str] | None = None,
+        source_session_ids: Sequence[str] | None = None,
         local_only: bool = False,
         extra_queries: Sequence[str] | None = None,
     ) -> list[AtomRetrievalResult]:
-        """Search atoms using Atom FTS5 + Atom Vector (when enabled) and fuse."""
+        """Search atoms using Atom FTS5 + bounded Atom Vector (when enabled) and fuse."""
+        norm_session_ids = self._normalize_id_sequence(session_ids)
+        norm_source_session_ids = self._normalize_id_sequence(source_session_ids)
+        if (
+            norm_session_ids is not None
+            and not norm_session_ids
+            and not norm_source_session_ids
+        ) or (
+            norm_source_session_ids is not None
+            and not norm_source_session_ids
+            and not norm_session_ids
+        ):
+            return []
+
         queries: list[str] = []
         seen_q: set[str] = set()
-        for q in (query, *(extra_queries or ())):
+        for q in (query, *(list(extra_queries or ())[:2])):
             cleaned = str(q or "").strip()
             if cleaned and cleaned not in seen_q:
                 seen_q.add(cleaned)
@@ -180,25 +358,44 @@ class AtomRetriever:
             and self.atom_vector_retriever.ntotal > 0
         )
 
-        fetch_limit = max(k * 2, k)
-        extra_kwargs = (
-            {"excluded_session_ids": tuple(excluded_session_ids)}
-            if excluded_session_ids
-            else {}
-        )
+        fetch_limit = max(k, 20)
+        extra_kwargs: dict[str, Any] = {}
+        if excluded_session_ids:
+            extra_kwargs["excluded_session_ids"] = tuple(excluded_session_ids)
+        if norm_session_ids is not None:
+            extra_kwargs["session_ids"] = norm_session_ids
+        if norm_source_session_ids is not None:
+            extra_kwargs["source_session_ids"] = norm_source_session_ids
 
         async def _run_fts(q: str):
             try:
-                return await self.atom_store.search_fts(
-                    query=q,
-                    limit=fetch_limit,
-                    session_id=session_id,
-                    persona_id=persona_id,
-                    interaction_type=interaction_type,
-                    source_platform=source_platform,
-                    source_session_id=source_session_id,
-                    **extra_kwargs,
-                )
+                try:
+                    return await self.atom_store.search_fts(
+                        query=q,
+                        limit=fetch_limit,
+                        session_id=session_id,
+                        persona_id=persona_id,
+                        interaction_type=interaction_type,
+                        source_platform=source_platform,
+                        source_session_id=source_session_id,
+                        **extra_kwargs,
+                    )
+                except TypeError:
+                    compat_kwargs = {
+                        key: val
+                        for key, val in extra_kwargs.items()
+                        if key not in ("session_ids", "source_session_ids")
+                    }
+                    return await self.atom_store.search_fts(
+                        query=q,
+                        limit=fetch_limit,
+                        session_id=session_id,
+                        persona_id=persona_id,
+                        interaction_type=interaction_type,
+                        source_platform=source_platform,
+                        source_session_id=source_session_id,
+                        **compat_kwargs,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -209,15 +406,19 @@ class AtomRetriever:
             if not use_vector or self.atom_vector_retriever is None:
                 return []
             try:
-                return await self.atom_vector_retriever.search(
+                return await self._search_vector_bounded(
                     query=q,
                     k=fetch_limit,
                     session_id=session_id,
+                    session_ids=norm_session_ids,
                     persona_id=persona_id,
                     interaction_type=interaction_type,
                     source_platform=source_platform,
                     source_session_id=source_session_id,
-                    **extra_kwargs,
+                    source_session_ids=norm_source_session_ids,
+                    excluded_session_ids=tuple(excluded_session_ids)
+                    if excluded_session_ids
+                    else None,
                 )
             except asyncio.CancelledError:
                 raise
@@ -330,10 +531,12 @@ class AtomRetriever:
         max_atoms_per_parent: int = 3,
         second_atom_boost: float = 0.10,
         session_id: str | None = None,
+        session_ids: Sequence[str] | None = None,
         persona_id: str | None = None,
         interaction_type: str | tuple[str, ...] | None = None,
         source_platform: str | None = None,
         source_session_id: str | None = None,
+        source_session_ids: Sequence[str] | None = None,
         relevance_only: bool = True,
         diagnostics: dict[str, Any] | None = None,
         excluded_session_ids: tuple[str, ...] | None = None,
@@ -345,10 +548,12 @@ class AtomRetriever:
             query=query,
             k=max(atom_k, k),
             session_id=session_id,
+            session_ids=session_ids,
             persona_id=persona_id,
             interaction_type=interaction_type,
             source_platform=source_platform,
             source_session_id=source_session_id,
+            source_session_ids=source_session_ids,
             relevance_only=relevance_only,
             diagnostics=diagnostics,
             excluded_session_ids=excluded_session_ids,

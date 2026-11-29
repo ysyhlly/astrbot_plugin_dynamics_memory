@@ -7,6 +7,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...storage.graph_store import GraphStore
+from ...storage.graph_store_read import (
+    DEFAULT_HUB_CANONICAL_VALUES,
+    DEFAULT_HUB_DEGREE_THRESHOLD,
+    DEFAULT_MAX_EDGES_PER_NODE,
+    DEFAULT_MAX_ENTRIES_PER_NODE,
+)
 from ..processors.text_processor import TextProcessor
 
 _DEFAULT_MAX_GRAPH_TOKENS = 12
@@ -23,7 +29,7 @@ class GraphKeywordResult:
 
 
 class GraphKeywordRetriever:
-    """Retrieve graph-memory candidates with FTS and one-hop expansion."""
+    """Retrieve graph-memory candidates with FTS and bounded one-hop expansion."""
 
     def __init__(
         self,
@@ -44,6 +50,97 @@ class GraphKeywordRetriever:
             1,
             int(self.config.get("graph_max_query_tokens", _DEFAULT_MAX_GRAPH_TOKENS)),
         )
+        self.max_edges_per_node = max(
+            1,
+            int(
+                self.config.get("graph_max_edges_per_node", DEFAULT_MAX_EDGES_PER_NODE)
+            ),
+        )
+        self.max_entries_per_node = max(
+            1,
+            int(
+                self.config.get(
+                    "graph_max_entries_per_node", DEFAULT_MAX_ENTRIES_PER_NODE
+                )
+            ),
+        )
+        self.hub_degree_threshold = max(
+            1,
+            int(
+                self.config.get(
+                    "graph_hub_degree_threshold", DEFAULT_HUB_DEGREE_THRESHOLD
+                )
+            ),
+        )
+        raw_hub_canonicals = self.config.get("graph_hub_canonical_values")
+        if raw_hub_canonicals is not None:
+            self.hub_canonical_values = frozenset(
+                str(v).strip().casefold()
+                for v in raw_hub_canonicals
+                if str(v or "").strip()
+            )
+        else:
+            self.hub_canonical_values = DEFAULT_HUB_CANONICAL_VALUES
+
+    async def _get_entries_for_nodes(
+        self,
+        *,
+        node_ids: list[int],
+        limit: int,
+        session_id: str | None,
+        persona_id: str | None,
+        source_platform: str | None,
+        interaction_type: str | tuple[str, ...] | None,
+        source_session_id: str | None,
+        extra_kwargs: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        try:
+            return await self.graph_store.get_entries_for_node_ids(
+                node_ids=node_ids,
+                limit=limit,
+                session_id=session_id,
+                persona_id=persona_id,
+                source_platform=source_platform,
+                interaction_type=interaction_type,
+                source_session_id=source_session_id,
+                max_entries_per_node=self.max_entries_per_node,
+                hub_degree_threshold=self.hub_degree_threshold,
+                hub_canonical_values=self.hub_canonical_values,
+                **extra_kwargs,
+            )
+        except TypeError:
+            return await self.graph_store.get_entries_for_node_ids(
+                node_ids=node_ids,
+                limit=limit,
+                session_id=session_id,
+                persona_id=persona_id,
+                source_platform=source_platform,
+                interaction_type=interaction_type,
+                source_session_id=source_session_id,
+                **extra_kwargs,
+            )
+
+    async def _get_neighbors(
+        self,
+        *,
+        node_ids: list[int],
+        limit: int,
+    ) -> list[int]:
+        if not node_ids:
+            return []
+        try:
+            return await self.graph_store.get_neighbor_node_ids(
+                node_ids=node_ids,
+                limit=limit,
+                max_edges_per_node=self.max_edges_per_node,
+                hub_degree_threshold=self.hub_degree_threshold,
+                hub_canonical_values=self.hub_canonical_values,
+            )
+        except TypeError:
+            return await self.graph_store.get_neighbor_node_ids(
+                node_ids=node_ids,
+                limit=limit,
+            )
 
     @staticmethod
     def _select_node_tokens(
@@ -115,23 +212,30 @@ class GraphKeywordRetriever:
             ),
         )
         matched_node_ids = [item["id"] for item in matched_nodes]
+        non_hub_seed_ids = [
+            item["id"]
+            for item in matched_nodes
+            if str(item.get("canonical_value") or "").strip().casefold()
+            not in self.hub_canonical_values
+        ]
         expansion_hits: list[dict[str, Any]] = []
         edge_neighbor_hits: list[dict[str, Any]] = []
         second_hop_hits: list[dict[str, Any]] = []
         if matched_node_ids:
+            entry_seed_ids = non_hub_seed_ids or matched_node_ids
             expansion_hits, first_hop_raw = await asyncio.gather(
-                self.graph_store.get_entries_for_node_ids(
-                    node_ids=matched_node_ids,
+                self._get_entries_for_nodes(
+                    node_ids=entry_seed_ids,
                     limit=max(self.expansion_limit, limit * 3),
                     session_id=session_id,
                     persona_id=persona_id,
                     source_platform=source_platform,
                     interaction_type=interaction_type,
                     source_session_id=source_session_id,
-                    **extra_kwargs,
+                    extra_kwargs=extra_kwargs,
                 ),
-                self.graph_store.get_neighbor_node_ids(
-                    node_ids=matched_node_ids,
+                self._get_neighbors(
+                    node_ids=non_hub_seed_ids,
                     limit=max(self.expansion_limit, limit * 3),
                 ),
             )
@@ -142,7 +246,7 @@ class GraphKeywordRetriever:
             if first_hop_node_ids:
                 if self.expansion_hops >= 2:
                     edge_neighbor_hits, second_hop_raw = await asyncio.gather(
-                        self.graph_store.get_entries_for_node_ids(
+                        self._get_entries_for_nodes(
                             node_ids=first_hop_node_ids,
                             limit=max(self.expansion_limit, limit * 3),
                             session_id=session_id,
@@ -150,9 +254,9 @@ class GraphKeywordRetriever:
                             source_platform=source_platform,
                             interaction_type=interaction_type,
                             source_session_id=source_session_id,
-                            **extra_kwargs,
+                            extra_kwargs=extra_kwargs,
                         ),
-                        self.graph_store.get_neighbor_node_ids(
+                        self._get_neighbors(
                             node_ids=first_hop_node_ids,
                             limit=max(self.expansion_limit, limit * 3),
                         ),
@@ -164,30 +268,26 @@ class GraphKeywordRetriever:
                         if node_id not in excluded_node_ids
                     ]
                     if second_hop_node_ids:
-                        second_hop_hits = (
-                            await self.graph_store.get_entries_for_node_ids(
-                                node_ids=second_hop_node_ids,
-                                limit=max(self.expansion_limit, limit * 3),
-                                session_id=session_id,
-                                persona_id=persona_id,
-                                source_platform=source_platform,
-                                interaction_type=interaction_type,
-                                source_session_id=source_session_id,
-                                **extra_kwargs,
-                            )
-                        )
-                else:
-                    edge_neighbor_hits = (
-                        await self.graph_store.get_entries_for_node_ids(
-                            node_ids=first_hop_node_ids,
+                        second_hop_hits = await self._get_entries_for_nodes(
+                            node_ids=second_hop_node_ids,
                             limit=max(self.expansion_limit, limit * 3),
                             session_id=session_id,
                             persona_id=persona_id,
                             source_platform=source_platform,
                             interaction_type=interaction_type,
                             source_session_id=source_session_id,
-                            **extra_kwargs,
+                            extra_kwargs=extra_kwargs,
                         )
+                else:
+                    edge_neighbor_hits = await self._get_entries_for_nodes(
+                        node_ids=first_hop_node_ids,
+                        limit=max(self.expansion_limit, limit * 3),
+                        session_id=session_id,
+                        persona_id=persona_id,
+                        source_platform=source_platform,
+                        interaction_type=interaction_type,
+                        source_session_id=source_session_id,
+                        extra_kwargs=extra_kwargs,
                     )
 
         aggregated: dict[int, GraphKeywordResult] = {}

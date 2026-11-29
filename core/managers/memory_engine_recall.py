@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+import math
 import time
 from collections import OrderedDict
 from dataclasses import replace
@@ -29,6 +30,8 @@ from ..summary_source import AtomProjectionProof, project_live_atoms, text_sha25
 from ..utils.json_utils import safe_json_dict
 from ..utils.number_utils import clamp_float
 from .agentic_recall_types import AgenticRecallOutcome as AgenticRecallOutcome
+
+EXPIRED_MEMORY_SCORE_MULTIPLIER = 0.55
 
 
 class MemoryEngineRecallMixin:
@@ -88,6 +91,8 @@ class MemoryEngineRecallMixin:
         temporal_intent: str | None = None,
         time_hint_days: int | None = None,
         phase_timings: dict[str, float] | None = None,
+        skip_rerank: bool = False,
+        purpose: str | None = None,
     ) -> list[HybridResult]:
         """
         检索相关记忆
@@ -104,6 +109,7 @@ class MemoryEngineRecallMixin:
         if not query or not query.strip():
             return []
 
+        effective_purpose = purpose or getattr(execution_context, "purpose", None)
         cache_key = self._search_cache_key(
             query,
             k,
@@ -118,6 +124,8 @@ class MemoryEngineRecallMixin:
             current_session_id=current_session_id,
             current_sender_id=current_sender_id,
             temporal_intent=temporal_intent,
+            skip_rerank=skip_rerank,
+            purpose=effective_purpose,
         )
         cached_results = (
             self._get_cached_search_results(cache_key) if cache_results else None
@@ -192,6 +200,8 @@ class MemoryEngineRecallMixin:
                 v2_kwargs["time_hint_days"] = time_hint_days
             if phase_timings is not None:
                 v2_kwargs["phase_timings"] = phase_timings
+            if skip_rerank:
+                v2_kwargs["skip_rerank"] = True
             try:
                 results = await self.dual_route_retriever.search(
                     query,
@@ -221,18 +231,36 @@ class MemoryEngineRecallMixin:
         else:
             if self.hybrid_retriever is None:
                 raise RuntimeError("混合检索器未初始化")
-            results = await self.hybrid_retriever.search(
-                query,
-                k,
-                session_id,
-                persona_id,
-                interaction_type=interaction_type,
-                source_platform=source_platform,
-                source_session_id=source_session_id,
-                diagnostics=route_diagnostics,
-                **exclusion_kwargs,
-                **execution_kwargs,
-            )
+            hr_kwargs: dict[str, Any] = {}
+            if skip_rerank:
+                hr_kwargs["skip_rerank"] = True
+            try:
+                results = await self.hybrid_retriever.search(
+                    query,
+                    k,
+                    session_id,
+                    persona_id,
+                    interaction_type=interaction_type,
+                    source_platform=source_platform,
+                    source_session_id=source_session_id,
+                    diagnostics=route_diagnostics,
+                    **exclusion_kwargs,
+                    **execution_kwargs,
+                    **hr_kwargs,
+                )
+            except TypeError:
+                results = await self.hybrid_retriever.search(
+                    query,
+                    k,
+                    session_id,
+                    persona_id,
+                    interaction_type=interaction_type,
+                    source_platform=source_platform,
+                    source_session_id=source_session_id,
+                    diagnostics=route_diagnostics,
+                    **exclusion_kwargs,
+                    **execution_kwargs,
+                )
 
         rerank_rejected_all = bool(route_diagnostics.get("rerank_rejected_all"))
 
@@ -352,6 +380,12 @@ class MemoryEngineRecallMixin:
         results = self._filter_by_retrieval_policy(
             await self._apply_atom_policy(results)
         )
+        results = self._apply_temporal_ttl_downweight(
+            results,
+            temporal_intent=temporal_intent,
+            purpose=effective_purpose,
+            query=query,
+        )
 
         def filter_scope(candidates):
             if all(not value for value in scope_filters.values()):
@@ -371,8 +405,14 @@ class MemoryEngineRecallMixin:
                 **scope_filters,
             )
             # The scoped result has a separate fresh validation before injection.
-            return await self._apply_atom_policy(
+            projected = await self._apply_atom_policy(
                 filter_scope(merged), skip_doc_ids=projected_ids
+            )
+            return self._apply_temporal_ttl_downweight(
+                projected,
+                temporal_intent=temporal_intent,
+                purpose=effective_purpose,
+                query=query,
             )
 
         if budgeted_reply:
@@ -1042,6 +1082,8 @@ class MemoryEngineRecallMixin:
         current_session_id: str | None = None,
         current_sender_id: str | None = None,
         temporal_intent: str | None = None,
+        skip_rerank: bool = False,
+        purpose: str | None = None,
     ) -> tuple[Any, ...]:
         return (
             self._search_cache_generation,
@@ -1058,6 +1100,8 @@ class MemoryEngineRecallMixin:
             current_session_id or "",
             current_sender_id or "",
             temporal_intent or "",
+            str(purpose or "").strip().lower() == "history_quote",
+            bool(skip_rerank),
             bool(touch_access),
             bool(self.dual_route_retriever is not None),
             round(float(self.config.get("document_route_weight", 0.65)), 4),
@@ -1129,6 +1173,92 @@ class MemoryEngineRecallMixin:
                     continue
             filtered.append(result)
         return filtered
+
+    def _apply_temporal_ttl_downweight(
+        self,
+        results: list[HybridResult],
+        *,
+        temporal_intent: str | None = None,
+        purpose: str | None = None,
+        query: str = "",
+        now: float | None = None,
+    ) -> list[HybridResult]:
+        """对已超过 expires_at 的时效记忆做召回期软降权（默认 ×0.55）。
+
+        当用户明确按具体日期或原话历史查询（``temporal_intent == "specific_date"``
+        或 ``purpose == "history_quote"``）时跳过降权，保留完整分数。
+        """
+        if not results:
+            return results
+
+        norm_intent = str(temporal_intent or "").strip().lower()
+        norm_purpose = str(purpose or "").strip().lower()
+        if norm_intent == "specific_date" or norm_purpose == "history_quote":
+            return results
+        if not norm_intent and query:
+            try:
+                from ..retrieval.query_rewriter import detect_temporal_intent
+
+                detected_intent, _ = detect_temporal_intent(query)
+                if detected_intent == "specific_date":
+                    return results
+            except Exception:
+                pass
+
+        current_ts = time.time() if now is None else float(now)
+        raw_multiplier = (getattr(self, "config", None) or {}).get(
+            "expired_memory_score_multiplier", EXPIRED_MEMORY_SCORE_MULTIPLIER
+        )
+        try:
+            multiplier = float(raw_multiplier)
+            if not math.isfinite(multiplier) or multiplier <= 0.0 or multiplier > 1.0:
+                multiplier = EXPIRED_MEMORY_SCORE_MULTIPLIER
+        except (TypeError, ValueError):
+            multiplier = EXPIRED_MEMORY_SCORE_MULTIPLIER
+
+        adjusted: list[HybridResult] = []
+        changed = False
+        for result in results:
+            metadata = getattr(result, "metadata", None)
+            if not isinstance(metadata, dict):
+                adjusted.append(result)
+                continue
+            raw_expires = metadata.get("expires_at")
+            if raw_expires is None or isinstance(raw_expires, bool):
+                adjusted.append(result)
+                continue
+            try:
+                expires_at = float(raw_expires)
+            except (TypeError, ValueError):
+                adjusted.append(result)
+                continue
+            if not math.isfinite(expires_at) or expires_at <= 0.0:
+                adjusted.append(result)
+                continue
+            if expires_at >= current_ts:
+                adjusted.append(result)
+                continue
+
+            breakdown = getattr(result, "score_breakdown", None)
+            if isinstance(breakdown, dict) and "temporal_ttl_multiplier" in breakdown:
+                adjusted.append(result)
+                continue
+
+            new_breakdown = dict(breakdown) if isinstance(breakdown, dict) else {}
+            new_breakdown["temporal_ttl_multiplier"] = multiplier
+            new_breakdown["temporal_expired"] = True
+            adjusted.append(
+                replace(
+                    result,
+                    final_score=float(result.final_score) * multiplier,
+                    score_breakdown=new_breakdown,
+                )
+            )
+            changed = True
+
+        if changed:
+            adjusted.sort(key=lambda item: float(item.final_score), reverse=True)
+        return adjusted
 
     async def _get_recent_memory_results(
         self,

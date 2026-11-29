@@ -53,14 +53,17 @@ class DualRouteRetriever:
             self.config.get("dynamic_route_weighting", True)
         )
         self.graph_route_timeout = float(
-            self.config.get("graph_route_timeout_seconds", 3.5)
+            self.config.get("graph_route_timeout_seconds", 2.0)
+        )
+        self.atom_route_timeout = float(
+            self.config.get("atom_route_timeout_seconds", 2.5)
         )
         self.rerank_post_fusion = bool(self.config.get("rerank_post_fusion", True))
         self.rerank_candidates = max(
             2, min(100, int(self.config.get("rerank_candidates", 20) or 20))
         )
         self.affinity_session_bonus = float(
-            self.config.get("affinity_session_bonus", 0.04)
+            self.config.get("affinity_session_bonus", 0.08)
         )
         self.affinity_speaker_bonus = float(
             self.config.get("affinity_speaker_bonus", 0.03)
@@ -121,10 +124,55 @@ class DualRouteRetriever:
         temporal_intent: str | None = None,
         time_hint_days: int | None = None,
         phase_timings: dict[str, float] | None = None,
+        skip_rerank: bool = False,
+        local_only: bool = False,
+        max_cross_group_results: int | None = None,
+        session_ids: Sequence[str] | None = None,
+        source_session_ids: Sequence[str] | None = None,
     ) -> list[HybridResult]:
         """Run Document + Atom + Graph routes concurrently, merge, and post-fusion rerank."""
-        local_only = getattr(execution_context, "local_only", False) is True
-        post_fusion_rerank = self._can_post_fusion_rerank(local_only)
+        norm_session_ids = (
+            tuple(
+                dict.fromkeys(
+                    str(v).strip() for v in session_ids if str(v or "").strip()
+                )
+            )
+            if session_ids is not None
+            else None
+        )
+        norm_source_session_ids = (
+            tuple(
+                dict.fromkeys(
+                    str(v).strip() for v in source_session_ids if str(v or "").strip()
+                )
+            )
+            if source_session_ids is not None
+            else None
+        )
+        if (
+            norm_session_ids is not None
+            and not norm_session_ids
+            and not norm_source_session_ids
+        ) or (
+            norm_source_session_ids is not None
+            and not norm_source_session_ids
+            and not norm_session_ids
+        ):
+            return []
+
+        multi_scope_filter = bool(norm_session_ids or norm_source_session_ids)
+        allowed_session_set = set(norm_session_ids) if norm_session_ids else None
+        allowed_source_session_set = (
+            set(norm_source_session_ids) if norm_source_session_ids else None
+        )
+
+        local_only = bool(
+            local_only or getattr(execution_context, "local_only", False) is True
+        )
+        post_fusion_rerank = (not skip_rerank) and self._can_post_fusion_rerank(
+            local_only
+        )
+        defer_doc_rerank = skip_rerank or post_fusion_rerank or local_only
 
         timeout = (
             execution_context.budget.remaining()
@@ -187,47 +235,142 @@ class DualRouteRetriever:
         doc_limit = (
             narrative_plan.initial
             if narrative_plan is not None
-            else max(self.doc_route_top_n if post_fusion_rerank else max(k * 2, k), k)
+            else max(self.doc_route_top_n if defer_doc_rerank else max(k * 2, k), k)
         )
         atom_limit = max(
-            self.atom_route_top_n if post_fusion_rerank else max(k * 2, k), k
+            self.atom_route_top_n if defer_doc_rerank else max(k * 2, k), k
         )
         graph_limit_init = (
             narrative_plan.initial
             if narrative_plan is not None
-            else max(self.graph_route_top_n if post_fusion_rerank else max(k * 2, k), k)
+            else max(self.graph_route_top_n if defer_doc_rerank else max(k * 2, k), k)
         )
+        if multi_scope_filter and session_id is None and source_session_id is None:
+            doc_limit = min(max(doc_limit * 2, k * 4), 120)
+            graph_limit_init = min(max(graph_limit_init * 2, k * 4), 120)
 
         try:
 
-            async def _run_doc_query(q: str, limit: int) -> list[HybridResult]:
-                call_opts = dict(doc_options)
-                if post_fusion_rerank:
-                    call_opts["skip_rerank"] = True
-                return await self.document_retriever.search(
-                    q,
-                    limit,
-                    session_id,
-                    persona_id,
-                    interaction_type=interaction_type,
-                    source_platform=source_platform,
-                    source_session_id=source_session_id,
-                    execution_context=execution_context,
-                    **call_opts,
+            def _matches_multi_scope(metadata: dict[str, Any]) -> bool:
+                if not multi_scope_filter:
+                    return True
+                cand_session = str(metadata.get("session_id") or "").strip()
+                cand_source = (
+                    str(metadata.get("source_session_id") or "").strip() or cand_session
                 )
+                if allowed_session_set and allowed_source_session_set:
+                    return (
+                        cand_session in allowed_session_set
+                        or cand_source in allowed_source_session_set
+                    )
+                if allowed_session_set:
+                    return cand_session in allowed_session_set
+                if allowed_source_session_set:
+                    return cand_source in allowed_source_session_set
+                return False
+
+            async def _run_doc_query(
+                q: str,
+                limit: int,
+                *,
+                override_session_id: str | None = session_id,
+                override_source_session_id: str | None = source_session_id,
+            ) -> list[HybridResult]:
+                call_opts = dict(doc_options)
+                if defer_doc_rerank:
+                    call_opts["skip_rerank"] = True
+                if local_only:
+                    call_opts["local_only"] = True
+                try:
+                    return await self.document_retriever.search(
+                        q,
+                        limit,
+                        override_session_id,
+                        persona_id,
+                        interaction_type=interaction_type,
+                        source_platform=source_platform,
+                        source_session_id=override_source_session_id,
+                        execution_context=execution_context,
+                        **call_opts,
+                    )
+                except TypeError:
+                    call_opts.pop("local_only", None)
+                    return await self.document_retriever.search(
+                        q,
+                        limit,
+                        override_session_id,
+                        persona_id,
+                        interaction_type=interaction_type,
+                        source_platform=source_platform,
+                        source_session_id=override_source_session_id,
+                        execution_context=execution_context,
+                        **call_opts,
+                    )
 
             async def document_candidates() -> list[HybridResult]:
                 started = time.monotonic()
                 try:
                     if not clean_sub_queries:
-                        return await _run_doc_query(query, doc_limit)
-                    sub_limit = max(10, doc_limit // 2)
-                    batches = await asyncio.gather(
-                        _run_doc_query(query, doc_limit),
-                        *(_run_doc_query(sq, sub_limit) for sq in clean_sub_queries),
-                        return_exceptions=True,
-                    )
-                    return self._merge_multi_query_docs(batches, doc_limit)
+                        rows = await _run_doc_query(query, doc_limit)
+                    else:
+                        sub_limit = max(10, doc_limit // 2)
+                        batches = await asyncio.gather(
+                            _run_doc_query(query, doc_limit),
+                            *(
+                                _run_doc_query(sq, sub_limit)
+                                for sq in clean_sub_queries
+                            ),
+                            return_exceptions=True,
+                        )
+                        rows = self._merge_multi_query_docs(batches, doc_limit)
+                    if (
+                        multi_scope_filter
+                        and session_id is None
+                        and source_session_id is None
+                    ):
+                        scoped_rows = [
+                            r
+                            for r in rows
+                            if _matches_multi_scope(
+                                r.metadata if isinstance(r.metadata, dict) else {}
+                            )
+                        ]
+                        if scoped_rows:
+                            return scoped_rows
+                        # Fallback if single global query returned 0 allowlisted hits
+                        # (e.g. crowded global pool or scoped retriever test doubles).
+                        fallback_targets = (
+                            norm_source_session_ids or norm_session_ids or ()
+                        )
+                        if fallback_targets and len(fallback_targets) <= 12:
+                            use_source = bool(norm_source_session_ids)
+                            per_limit = max(k, min(doc_limit, 20))
+                            fb_batches = await asyncio.gather(
+                                *(
+                                    _run_doc_query(
+                                        query,
+                                        per_limit,
+                                        override_session_id=None if use_source else sid,
+                                        override_source_session_id=sid
+                                        if use_source
+                                        else None,
+                                    )
+                                    for sid in fallback_targets
+                                ),
+                                return_exceptions=True,
+                            )
+                            merged_fb = self._merge_multi_query_docs(
+                                fb_batches, doc_limit
+                            )
+                            return [
+                                r
+                                for r in merged_fb
+                                if _matches_multi_scope(
+                                    r.metadata if isinstance(r.metadata, dict) else {}
+                                )
+                            ]
+                        return []
+                    return rows
                 finally:
                     self._record_phase(phase_timings, "doc_route", started)
 
@@ -248,23 +391,32 @@ class DualRouteRetriever:
                         self.atom_retriever, "search_parents", None
                     )
                     if callable(search_parents):
-                        return await search_parents(
-                            query,
-                            k=atom_limit,
-                            atom_k=max(30, atom_limit),
-                            session_id=session_id,
-                            persona_id=persona_id,
-                            interaction_type=interaction_type,
-                            source_platform=source_platform,
-                            source_session_id=source_session_id,
-                            relevance_only=True,
-                            diagnostics=atom_diagnostics
+                        sp_kwargs: dict[str, Any] = {
+                            "k": atom_limit,
+                            "atom_k": max(30, atom_limit),
+                            "session_id": session_id,
+                            "persona_id": persona_id,
+                            "interaction_type": interaction_type,
+                            "source_platform": source_platform,
+                            "source_session_id": source_session_id,
+                            "relevance_only": True,
+                            "diagnostics": atom_diagnostics
                             if diagnostics is not None
                             else None,
-                            excluded_session_ids=excluded_session_ids,
-                            local_only=local_only,
-                            extra_queries=clean_sub_queries or None,
-                        )
+                            "excluded_session_ids": excluded_session_ids,
+                            "local_only": local_only,
+                            "extra_queries": clean_sub_queries or None,
+                        }
+                        if norm_session_ids is not None:
+                            sp_kwargs["session_ids"] = norm_session_ids
+                        if norm_source_session_ids is not None:
+                            sp_kwargs["source_session_ids"] = norm_source_session_ids
+                        try:
+                            return await search_parents(query, **sp_kwargs)
+                        except TypeError:
+                            sp_kwargs.pop("session_ids", None)
+                            sp_kwargs.pop("source_session_ids", None)
+                            return await search_parents(query, **sp_kwargs)
                     # Backwards compatibility for custom AtomRetriever doubles
                     raw_atoms = await self.atom_retriever.search(
                         query,
@@ -290,10 +442,15 @@ class DualRouteRetriever:
             def atom_route():
                 if self.atom_retriever is None:
                     return asyncio.sleep(0, result=([], None))
+                sub_timeout = (
+                    min(timeout, self.atom_route_timeout)
+                    if self.atom_route_timeout > 0
+                    else timeout
+                )
                 return search_route(
                     "atom",
                     atom_candidates(),
-                    timeout,
+                    sub_timeout,
                     safe_errors=True,
                 )
 
@@ -302,17 +459,34 @@ class DualRouteRetriever:
                 try:
                     limit = graph_limit_init
                     while True:
-                        rows = await self.graph_retriever.search(
-                            query,
-                            limit,
-                            session_id or source_session_id,
-                            persona_id,
-                            source_platform=source_platform,
-                            interaction_type=interaction_type,
-                            source_session_id=source_session_id,
-                            execution_context=graph_context,
-                            **graph_options,
-                        )
+                        g_call_opts = dict(graph_options)
+                        if local_only:
+                            g_call_opts["local_only"] = True
+                        try:
+                            rows = await self.graph_retriever.search(
+                                query,
+                                limit,
+                                session_id or source_session_id,
+                                persona_id,
+                                source_platform=source_platform,
+                                interaction_type=interaction_type,
+                                source_session_id=source_session_id,
+                                execution_context=graph_context,
+                                **g_call_opts,
+                            )
+                        except TypeError:
+                            g_call_opts.pop("local_only", None)
+                            rows = await self.graph_retriever.search(
+                                query,
+                                limit,
+                                session_id or source_session_id,
+                                persona_id,
+                                source_platform=source_platform,
+                                interaction_type=interaction_type,
+                                source_session_id=source_session_id,
+                                execution_context=graph_context,
+                                **g_call_opts,
+                            )
                         if narrative_plan is None or not rows:
                             return rows
                         ids = list(dict.fromkeys(r.doc_id for r in rows))
@@ -484,6 +658,8 @@ class DualRouteRetriever:
         # Validate hydrated docs against active status & scope policy
         def _is_valid_parent(doc_id: int, metadata: dict[str, Any]) -> bool:
             if str(metadata.get("status") or "active") != "active":
+                return False
+            if multi_scope_filter and not _matches_multi_scope(metadata):
                 return False
             if doc_id not in doc_map:
                 if session_id is not None and metadata.get("session_id") != session_id:
@@ -674,8 +850,136 @@ class DualRouteRetriever:
 
         effective_session_id = current_session_id or session_id or source_session_id
 
+        if skip_rerank:
+            # Return pre-rerank merged candidates for outer multi-scope unified rerank.
+            if diagnostics is not None and len(merged_candidates) > k:
+                diagnostics["candidate_limited"] = True
+            return merged_candidates[:k]
+
         if post_fusion_rerank:
-            rerank_timeout = self.document_retriever.rerank_timeout_seconds
+            return await self.rerank_merged_candidates(
+                query,
+                merged_candidates,
+                k,
+                execution_context=execution_context,
+                diagnostics=diagnostics,
+                routes_hit_by_id=routes_hit_by_id,
+                current_session_id=effective_session_id,
+                current_sender_id=current_sender_id,
+                current_sender_name=current_sender_name,
+                temporal_intent=effective_temporal_intent,
+                time_hint_days=effective_time_hint_days,
+                phase_timings=phase_timings,
+                relevance_only=relevance_only,
+                max_cross_group_results=max_cross_group_results,
+            )
+
+        # Fallback path when rerank is disabled or unavailable (no graph presence floor!)
+        if not relevance_only:
+            now = time.time()
+            self._apply_post_rerank_scoring(
+                merged_candidates,
+                routes_hit_by_id=routes_hit_by_id,
+                current_session_id=effective_session_id,
+                current_sender_id=current_sender_id,
+                current_sender_name=current_sender_name,
+                temporal_intent=effective_temporal_intent,
+                time_hint_days=effective_time_hint_days,
+                now=now,
+                use_rerank_base=False,
+            )
+        merged_candidates.sort(
+            key=lambda item: (item.final_score, -item.doc_id), reverse=True
+        )
+        mmr_fn = getattr(self.document_retriever, "_apply_mmr", None)
+        if not relevance_only and len(merged_candidates) > 1 and callable(mmr_fn):
+            mmr_limit = (
+                len(merged_candidates) if max_cross_group_results is not None else k
+            )
+            mmr_ordered = await asyncio.to_thread(mmr_fn, merged_candidates, mmr_limit)
+            final_results = self._select_with_cross_group_cap(
+                mmr_ordered,
+                k,
+                current_session_id=effective_session_id,
+                max_cross_group_results=max_cross_group_results,
+            )
+        else:
+            final_results = self._select_with_cross_group_cap(
+                merged_candidates,
+                k,
+                current_session_id=effective_session_id,
+                max_cross_group_results=max_cross_group_results,
+            )
+        if diagnostics is not None and len(merged_candidates) > k:
+            diagnostics["candidate_limited"] = True
+        return final_results
+
+    async def rerank_merged_candidates(
+        self,
+        query: str,
+        candidates: list[HybridResult],
+        k: int,
+        *,
+        execution_context=None,
+        diagnostics: dict[str, Any] | None = None,
+        routes_hit_by_id: dict[int, set[str]] | None = None,
+        current_session_id: str | None = None,
+        current_sender_id: str | None = None,
+        current_sender_name: str | None = None,
+        temporal_intent: str | None = None,
+        time_hint_days: int | None = None,
+        phase_timings: dict[str, float] | None = None,
+        relevance_only: bool = False,
+        timeout_seconds: float | None = None,
+        max_cross_group_results: int | None = None,
+    ) -> list[HybridResult]:
+        """Deduplicate merged multi-scope candidates by doc_id and run ONE unified Rerank."""
+        if not candidates or k <= 0:
+            return []
+
+        deduped_by_id: dict[int, HybridResult] = {}
+        for item in candidates:
+            existing = deduped_by_id.get(item.doc_id)
+            if existing is None or (item.rrf_score, item.final_score) > (
+                existing.rrf_score,
+                existing.final_score,
+            ):
+                deduped_by_id[item.doc_id] = item
+        merged_candidates = list(deduped_by_id.values())
+        merged_candidates.sort(
+            key=lambda item: (item.rrf_score, item.final_score, -item.doc_id),
+            reverse=True,
+        )
+
+        if routes_hit_by_id is None:
+            routes_hit_by_id = {}
+            for item in merged_candidates:
+                count = int(
+                    (item.score_breakdown or {}).get("routes_hit_count", 1) or 1
+                )
+                routes_hit_by_id[item.doc_id] = {"r1", "r2"} if count >= 2 else {"r1"}
+
+        effective_temporal_intent = temporal_intent
+        effective_time_hint_days = time_hint_days
+        if effective_temporal_intent is None:
+            effective_temporal_intent, detected_days = detect_temporal_intent(query)
+            if effective_time_hint_days is None:
+                effective_time_hint_days = detected_days
+
+        local_only = getattr(execution_context, "local_only", False) is True
+        can_rerank = (
+            not local_only
+            and bool(getattr(self.document_retriever, "rerank_enabled", False))
+            and getattr(self.document_retriever, "rerank_provider_resolver", None)
+            is not None
+        )
+
+        if can_rerank:
+            rerank_timeout = (
+                max(0.05, float(timeout_seconds))
+                if timeout_seconds is not None
+                else self.document_retriever.rerank_timeout_seconds
+            )
             budget_exhausted = False
             if execution_context is not None:
                 remaining_budget = execution_context.budget.search_remaining()
@@ -717,7 +1021,12 @@ class DualRouteRetriever:
                     ),
                 )
                 pool_size = max(k, min(eff_rerank_candidates, len(merged_candidates)))
-                rerank_pool = merged_candidates[:pool_size]
+                rerank_pool = self._select_rerank_pool(
+                    merged_candidates,
+                    pool_size,
+                    current_session_id=current_session_id,
+                    max_cross_group_results=max_cross_group_results,
+                )
                 rerank_started = time.monotonic()
                 rerank_timings = (
                     execution_context.route_elapsed_ms
@@ -750,7 +1059,6 @@ class DualRouteRetriever:
 
             if rerank_meta.get("reranked"):
                 if not reranked:
-                    # Absolute threshold hard-rejected all candidates -> zero noise!
                     return []
 
                 if relevance_only:
@@ -765,14 +1073,18 @@ class DualRouteRetriever:
                         key=lambda item: (item.final_score, -item.doc_id), reverse=True
                     )
                     effective_k = min(k, int(rerank_meta.get("effective_k", k)))
-                    return reranked[:effective_k]
+                    return self._select_with_cross_group_cap(
+                        reranked,
+                        effective_k,
+                        current_session_id=current_session_id,
+                        max_cross_group_results=max_cross_group_results,
+                    )
 
-                # Post-rerank gentle tie-break: importance + affinity + intent-aware temporal
                 now = time.time()
                 self._apply_post_rerank_scoring(
                     reranked,
                     routes_hit_by_id=routes_hit_by_id,
-                    current_session_id=effective_session_id,
+                    current_session_id=current_session_id,
                     current_sender_id=current_sender_id,
                     current_sender_name=current_sender_name,
                     temporal_intent=effective_temporal_intent,
@@ -787,22 +1099,36 @@ class DualRouteRetriever:
                     return []
                 mmr_fn = getattr(self.document_retriever, "_apply_mmr", None)
                 if len(reranked) > 1 and callable(mmr_fn):
-                    final_results = await asyncio.to_thread(
-                        mmr_fn, reranked, effective_k
+                    mmr_limit = (
+                        len(reranked)
+                        if max_cross_group_results is not None
+                        else effective_k
+                    )
+                    mmr_ordered = await asyncio.to_thread(mmr_fn, reranked, mmr_limit)
+                    final_results = self._select_with_cross_group_cap(
+                        mmr_ordered,
+                        effective_k,
+                        current_session_id=current_session_id,
+                        max_cross_group_results=max_cross_group_results,
                     )
                 else:
-                    final_results = reranked[:effective_k]
+                    final_results = self._select_with_cross_group_cap(
+                        reranked,
+                        effective_k,
+                        current_session_id=current_session_id,
+                        max_cross_group_results=max_cross_group_results,
+                    )
                 if diagnostics is not None and len(merged_candidates) > effective_k:
                     diagnostics["candidate_limited"] = True
                 return final_results
 
-        # Fallback path when rerank is disabled or unavailable (no graph presence floor!)
+        # Fallback path when rerank is disabled, unavailable, or budget exhausted
         if not relevance_only:
             now = time.time()
             self._apply_post_rerank_scoring(
                 merged_candidates,
                 routes_hit_by_id=routes_hit_by_id,
-                current_session_id=effective_session_id,
+                current_session_id=current_session_id,
                 current_sender_id=current_sender_id,
                 current_sender_name=current_sender_name,
                 temporal_intent=effective_temporal_intent,
@@ -815,12 +1141,151 @@ class DualRouteRetriever:
         )
         mmr_fn = getattr(self.document_retriever, "_apply_mmr", None)
         if not relevance_only and len(merged_candidates) > 1 and callable(mmr_fn):
-            final_results = await asyncio.to_thread(mmr_fn, merged_candidates, k)
+            mmr_limit = (
+                len(merged_candidates) if max_cross_group_results is not None else k
+            )
+            mmr_ordered = await asyncio.to_thread(mmr_fn, merged_candidates, mmr_limit)
+            final_results = self._select_with_cross_group_cap(
+                mmr_ordered,
+                k,
+                current_session_id=current_session_id,
+                max_cross_group_results=max_cross_group_results,
+            )
         else:
-            final_results = merged_candidates[:k]
+            final_results = self._select_with_cross_group_cap(
+                merged_candidates,
+                k,
+                current_session_id=current_session_id,
+                max_cross_group_results=max_cross_group_results,
+            )
         if diagnostics is not None and len(merged_candidates) > k:
             diagnostics["candidate_limited"] = True
         return final_results
+
+    @staticmethod
+    def _is_cross_group_candidate(
+        item: HybridResult, current_session_id: str | None
+    ) -> bool:
+        """Return True when ``item`` belongs to a different group/session."""
+        metadata = item.metadata if isinstance(item.metadata, dict) else {}
+        raw_flag = metadata.get("is_cross_group")
+        if raw_flag is True:
+            return True
+        if raw_flag is False:
+            return False
+        if raw_flag is not None and bool(raw_flag):
+            return True
+        norm_session = str(current_session_id or "").strip()
+        if not norm_session:
+            return False
+        cand_sessions = (
+            str(metadata.get("session_id") or "").strip(),
+            str(metadata.get("source_session_id") or "").strip(),
+            str(metadata.get("source_umo") or "").strip(),
+        )
+        non_empty = [val for val in cand_sessions if val]
+        if not non_empty:
+            return False
+        return norm_session not in non_empty
+
+    @classmethod
+    def _select_rerank_pool(
+        cls,
+        candidates: list[HybridResult],
+        pool_size: int,
+        *,
+        current_session_id: str | None,
+        max_cross_group_results: int | None,
+    ) -> list[HybridResult]:
+        """Slice pre-rerank pool without letting cross-group hits starve same-group items."""
+        if (
+            max_cross_group_results is None
+            or pool_size <= 0
+            or len(candidates) <= pool_size
+        ):
+            return candidates[:pool_size]
+
+        cap = max(0, int(max_cross_group_results))
+        if cap == 0:
+            same_group = [
+                item
+                for item in candidates
+                if not cls._is_cross_group_candidate(item, current_session_id)
+            ]
+            return same_group[:pool_size]
+
+        same_group_items: list[HybridResult] = []
+        cross_group_items: list[HybridResult] = []
+        for item in candidates:
+            if cls._is_cross_group_candidate(item, current_session_id):
+                cross_group_items.append(item)
+            else:
+                same_group_items.append(item)
+
+        if not same_group_items or not cross_group_items:
+            return candidates[:pool_size]
+
+        # Guarantee room for same-group candidates while letting top cross-group
+        # candidates compete up to a generous 2x cap share of the rerank pool.
+        max_cross_in_pool = min(len(cross_group_items), max(cap * 2, cap))
+        min_same_in_pool = min(
+            len(same_group_items), max(0, pool_size - max_cross_in_pool)
+        )
+        chosen: list[HybridResult] = []
+        chosen_ids: set[int] = set()
+        for item in same_group_items[:min_same_in_pool]:
+            chosen.append(item)
+            chosen_ids.add(item.doc_id)
+
+        cross_added = 0
+        for item in candidates:
+            if len(chosen) >= pool_size:
+                break
+            if item.doc_id in chosen_ids:
+                continue
+            if cls._is_cross_group_candidate(item, current_session_id):
+                if (
+                    cross_added >= max_cross_in_pool
+                    and len(chosen) + (len(same_group_items) - min_same_in_pool)
+                    >= pool_size
+                ):
+                    continue
+                cross_added += 1
+            chosen.append(item)
+            chosen_ids.add(item.doc_id)
+
+        # Preserve original RRF ordering for deterministic rerank input.
+        order_index = {item.doc_id: idx for idx, item in enumerate(candidates)}
+        chosen.sort(key=lambda item: order_index.get(item.doc_id, 0))
+        return chosen[:pool_size]
+
+    @classmethod
+    def _select_with_cross_group_cap(
+        cls,
+        candidates: list[HybridResult],
+        limit: int,
+        *,
+        current_session_id: str | None,
+        max_cross_group_results: int | None,
+    ) -> list[HybridResult]:
+        """Select up to ``limit`` items while capping cross-group slots."""
+        if limit <= 0 or not candidates:
+            return []
+        if max_cross_group_results is None:
+            return candidates[:limit]
+
+        cap = max(0, int(max_cross_group_results))
+        selected: list[HybridResult] = []
+        cross_count = 0
+        for item in candidates:
+            if len(selected) >= limit:
+                break
+            if cls._is_cross_group_candidate(item, current_session_id):
+                if cross_count >= cap:
+                    continue
+                cross_count += 1
+            selected.append(item)
+        return selected
 
     def _apply_post_rerank_scoring(
         self,
@@ -840,13 +1305,17 @@ class DualRouteRetriever:
         Formula (per approved design plan):
             S_final = 0.85 * p_rerank + 0.05 * importance + B_affinity + B_temporal
         where:
-            B_affinity = same_session(+0.04) + same_speaker(+0.03) + multi_route(+0.03)
+            B_affinity = same_session(+0.08 default) + same_speaker(+0.03) + multi_route(+0.03)
             B_temporal = +0.10 * exp(-0.08 * days_old) ONLY when temporal_intent == "recent"
                          (0.0 otherwise — NEVER penalizes timeless facts!).
         """
         norm_session = str(current_session_id or "").strip()
         norm_sender_id = str(current_sender_id or "").strip()
         norm_sender_name = str(current_sender_name or "").strip().casefold()
+        has_explicit_cross_group = any(
+            isinstance(c.metadata, dict) and bool(c.metadata.get("is_cross_group"))
+            for c in candidates
+        )
 
         for item in candidates:
             metadata = item.metadata if isinstance(item.metadata, dict) else {}
@@ -860,13 +1329,26 @@ class DualRouteRetriever:
             )
             importance = clamp_float(metadata.get("importance"), default=0.5)
 
-            # 1. Session affinity (+0.04)
+            # 1. Session affinity (+0.08 default for same-session, 0.0 for cross-group)
+            raw_cross_flag = metadata.get("is_cross_group")
+            explicit_same_group = raw_cross_flag is False
+            explicit_cross_group = raw_cross_flag is True or (
+                raw_cross_flag is not None and bool(raw_cross_flag)
+            )
+            is_cross_group = self._is_cross_group_candidate(item, norm_session)
             session_bonus = 0.0
-            if norm_session and (
-                str(metadata.get("session_id") or "").strip() == norm_session
-                or str(metadata.get("source_session_id") or "").strip() == norm_session
-            ):
+            if explicit_same_group:
                 session_bonus = self.affinity_session_bonus
+            elif not explicit_cross_group:
+                if norm_session and (
+                    str(metadata.get("session_id") or "").strip() == norm_session
+                    or str(metadata.get("source_session_id") or "").strip()
+                    == norm_session
+                    or str(metadata.get("source_umo") or "").strip() == norm_session
+                ):
+                    session_bonus = self.affinity_session_bonus
+                elif not norm_session and has_explicit_cross_group:
+                    session_bonus = self.affinity_session_bonus
 
             # 2. Speaker affinity (+0.03)
             speaker_bonus = 0.0
@@ -903,6 +1385,7 @@ class DualRouteRetriever:
                     "affinity_multi_route_bonus": round(multi_route_bonus, 4),
                     "temporal_bonus": round(temporal_bonus, 4),
                     "temporal_intent": temporal_intent,
+                    "is_cross_group": is_cross_group,
                     "final_score": round(final_score, 4),
                 }
             )

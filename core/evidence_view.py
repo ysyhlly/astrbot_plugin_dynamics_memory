@@ -11,7 +11,14 @@ from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
-from ..storage.evidence_sidecar import EvidenceSidecar
+from ..storage.evidence_sidecar import (
+    DEFAULT_MAX_PENDING_PER_SCOPE,
+    DEFAULT_PER_SCOPE_HOURLY_LIMIT,
+    DEFAULT_STALE_QUEUE_DAYS,
+    QUEUE_PRIORITY_HOT,
+    QUEUE_PRIORITY_NORMAL,
+    EvidenceSidecar,
+)
 from .evidence_projection import (
     MAX_MATERIALS,
     PURPOSES,
@@ -47,7 +54,9 @@ class EvidenceViewService:
         | None = None,
         *,
         queue_size: int = 128,
-        per_scope_hourly_limit: int = 24,
+        per_scope_hourly_limit: int = DEFAULT_PER_SCOPE_HOURLY_LIMIT,
+        max_pending_per_scope: int = DEFAULT_MAX_PENDING_PER_SCOPE,
+        stale_queue_days: int = DEFAULT_STALE_QUEUE_DAYS,
         material_loader: Callable[[dict], Awaitable[dict | None]] | None = None,
         conversation_row_loader: Callable[[dict], Awaitable[dict | None]] | None = None,
         event_loader: Callable[[dict, str], Awaitable[dict | None]] | None = None,
@@ -62,6 +71,8 @@ class EvidenceViewService:
         self.derive_callback = derive_callback
         self.queue_size = max(1, int(queue_size))
         self.per_scope_hourly_limit = max(1, int(per_scope_hourly_limit))
+        self.max_pending_per_scope = max(0, int(max_pending_per_scope))
+        self.stale_queue_days = max(1, int(stale_queue_days))
         self.material_loader = material_loader
         self.conversation_row_loader = conversation_row_loader
         self.event_loader = event_loader
@@ -158,7 +169,15 @@ class EvidenceViewService:
     def admission_diagnostics(self) -> dict:
         return {**self._admission_stats, "pending": len(self._admissions)}
 
-    def _defer_admissions(self, prepared, scope, purpose, card_version):
+    def _defer_admissions(
+        self,
+        prepared,
+        scope,
+        purpose,
+        card_version,
+        *,
+        priority: int = QUEUE_PRIORITY_NORMAL,
+    ):
         """Schedule durable admission without delaying a cached evidence read."""
         if (
             not self.derive_callback
@@ -174,6 +193,7 @@ class EvidenceViewService:
                 "admission_pending": 0,
             }
         accepted, deferred = 0, 0
+        prio = int(priority)
         for descriptor, material in prepared:
             key = (
                 descriptor["material_id"],
@@ -183,6 +203,15 @@ class EvidenceViewService:
                 card_version,
             )
             if key in self._admissions:
+                existing = self._admissions[key]
+                if prio > existing[4]:
+                    self._admissions[key] = (
+                        existing[0],
+                        existing[1],
+                        existing[2],
+                        existing[3],
+                        prio,
+                    )
                 self._admission_stats["coalesced"] += 1
                 accepted += 1
                 continue
@@ -194,6 +223,7 @@ class EvidenceViewService:
                 copy.deepcopy(scope),
                 purpose,
                 card_version,
+                prio,
             )
             accepted += 1
         if self._admissions and (
@@ -215,7 +245,7 @@ class EvidenceViewService:
     async def _run_admissions(self):
         try:
             while self._admissions and not self._stopping:
-                key, (material, scope, purpose, card) = next(
+                key, (material, scope, purpose, card, priority) = next(
                     iter(self._admissions.items())
                 )
                 try:
@@ -223,7 +253,11 @@ class EvidenceViewService:
                     # derivation worker re-reads authoritative input and policy.
                     result = await asyncio.wait_for(
                         self.queue_material_derivation(
-                            [material], scope=scope, purpose=purpose, card_version=card
+                            [material],
+                            scope=scope,
+                            purpose=purpose,
+                            card_version=card,
+                            priority=priority,
                         ),
                         timeout=10,
                     )
@@ -238,6 +272,26 @@ class EvidenceViewService:
         finally:
             if self._admission_worker is asyncio.current_task():
                 self._admission_worker = None
+
+    async def prune_stale_queue(
+        self,
+        stale_days: float | None = None,
+        max_pending_per_scope: int | None = None,
+        *,
+        now: float | None = None,
+        active_umos: set[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, int]:
+        """Purge stale owner_wait/deferred queue entries and enforce per-scope backlog cap."""
+        return await self.sidecar.prune_stale_queue(
+            stale_days=self.stale_queue_days if stale_days is None else stale_days,
+            max_pending_per_scope=(
+                self.max_pending_per_scope
+                if max_pending_per_scope is None
+                else max_pending_per_scope
+            ),
+            now=self.clock() if now is None else now,
+            active_umos=active_umos,
+        )
 
     def wake_scheduler(self) -> None:
         """Wake the durable scheduler after a fake-clock advance or new admission."""
@@ -759,6 +813,7 @@ class EvidenceViewService:
         scope: dict | None = None,
         purpose: str = "reply",
         card_version: str = "",
+        priority: int = QUEUE_PRIORITY_NORMAL,
     ) -> dict:
         if purpose not in PURPOSES or not isinstance(materials, list):
             return {
@@ -860,6 +915,8 @@ class EvidenceViewService:
                 now=self.clock(),
                 queue_size=self.queue_size,
                 owner_ready=owner_ready,
+                priority=priority,
+                max_pending_per_scope=self.max_pending_per_scope,
             )
             if outcome == "queued":
                 accepted += 1
@@ -875,7 +932,11 @@ class EvidenceViewService:
                 terminal += 1
             else:
                 skipped += 1
-        if accepted or deferred:
+        if (
+            accepted
+            or deferred
+            or (duplicates and int(priority) > QUEUE_PRIORITY_NORMAL)
+        ):
             self._wakeup.set()
         return {
             "schema_version": 1,
@@ -899,6 +960,7 @@ class EvidenceViewService:
         materials: list[dict] | None = None,
         typed_items: list[dict] | None = None,
         allow_derivation: bool = True,
+        priority: int | None = None,
     ) -> dict:
         """Read only ready cache, enqueue misses, and return a bounded immutable projection."""
         if purpose not in PURPOSES:
@@ -1072,10 +1134,26 @@ class EvidenceViewService:
             for desc, material in prepared
             if desc["material_id"] not in revoked_ids
             and desc.get("source_family_id", "") not in revoked_ids
-            and desc["material_id"] not in cache
+            and (
+                desc["material_id"] not in cache
+                or cache[desc["material_id"]].get("status") in {"queued", "deferred"}
+            )
         ]
+        effective_priority = (
+            QUEUE_PRIORITY_HOT
+            if priority is None and purpose == "reply"
+            else QUEUE_PRIORITY_NORMAL
+            if priority is None
+            else int(priority)
+        )
         queued = (
-            self._defer_admissions(queueable, scope, purpose, card_version)
+            self._defer_admissions(
+                queueable,
+                scope,
+                purpose,
+                card_version,
+                priority=effective_priority,
+            )
             if allow_derivation and queueable
             else {
                 "queued": 0,

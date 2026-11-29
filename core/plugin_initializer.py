@@ -759,7 +759,7 @@ class PluginInitializer(InitializerFaissMixin):
             "rerank_medium_confidence_cap": get(
                 "recall_engine.rerank_medium_confidence_cap", 3
             ),
-            "rerank_timeout_seconds": get("recall_engine.rerank_timeout_seconds", 1.2),
+            "rerank_timeout_seconds": get("recall_engine.rerank_timeout_seconds", 2.5),
             "query_rewrite_enabled": get("recall_engine.query_rewrite_enabled", True),
             "query_rewrite_provider_id": get(
                 "recall_engine.query_rewrite_provider_id", ""
@@ -804,7 +804,7 @@ class PluginInitializer(InitializerFaissMixin):
                 "graph_memory.dynamic_route_weighting", True
             ),
             "graph_route_timeout_seconds": get(
-                "graph_memory.graph_route_timeout_seconds", 3.5
+                "graph_memory.graph_route_timeout_seconds", 2.0
             ),
             "graph_max_topics": get("graph_memory.max_topics_per_memory", 6),
             "graph_max_participants": get(
