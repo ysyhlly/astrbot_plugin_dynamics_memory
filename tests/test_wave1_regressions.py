@@ -143,7 +143,7 @@ async def test_settings_update_hot_refreshes_dual_route_timeout_without_500(tmp_
         memory_loader=AsyncMock(return_value=None),
         config={},
     )
-    assert engine.dual_route_retriever.graph_route_timeout == pytest.approx(3.5)
+    assert engine.dual_route_retriever.graph_route_timeout == pytest.approx(2.0)
 
     plugin = SimpleNamespace(
         config_manager=config_manager,
@@ -191,11 +191,11 @@ async def test_graph_route_timeout_default_and_graceful_fallback(caplog):
         )
     )
     assert (
-        schema["graph_memory"]["items"]["graph_route_timeout_seconds"]["default"] == 3.5
+        schema["graph_memory"]["items"]["graph_route_timeout_seconds"]["default"] == 2.0
     )
     assert ConfigManager({}).get(
         "graph_memory.graph_route_timeout_seconds"
-    ) == pytest.approx(3.5)
+    ) == pytest.approx(2.0)
 
     doc_hit = HybridResult(
         doc_id=1,

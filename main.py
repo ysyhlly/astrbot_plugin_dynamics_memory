@@ -1950,7 +1950,8 @@ class LivingMemoryPlugin(PluginHelpersMixin, SeriesMixin, Star):
                 rewriter = getattr(self, "_narrative_query_rewriter", None)
                 if rewriter is None:
                     rewriter = QueryRewriter(
-                        context=self.context, config_manager=self.config_manager
+                        context=getattr(self, "context", None),
+                        config_manager=self.config_manager,
                     )
                     self._narrative_query_rewriter = rewriter
 

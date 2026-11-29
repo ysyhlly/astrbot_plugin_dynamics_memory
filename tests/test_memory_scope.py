@@ -315,10 +315,17 @@ def test_private_policy_is_disabled_by_default_and_without_persona():
 
 def test_group_policy_reads_group_only_and_keeps_unknown_in_own_scope():
     group = "test:GroupMessage:group-a"
+    peer = "test:GroupMessage:group-b"
     policy = resolve_memory_access_policy(
-        _config(filtering_settings={"use_session_filtering": False}),
+        _config(
+            filtering_settings={
+                "use_session_filtering": False,
+                "shared_group_sources": [group, peer],
+            }
+        ),
         _Event(session_id=group),
         persona_id="persona-a",
+        verified_group_sessions=[group, peer],
     )
 
     assert policy.message_kind == "group"
@@ -326,11 +333,13 @@ def test_group_policy_reads_group_only_and_keeps_unknown_in_own_scope():
     assert policy.write_interaction_type == "group_chat"
     assert policy.write_visibility == "group"
     assert len(policy.read_scopes) == 2
-    assert policy.read_scopes[0].session_ids is None
-    assert policy.read_scopes[0].interaction_types == ("group_chat",)
-    assert policy.read_scopes[0].source_platform == "test"
-    assert policy.read_scopes[1].session_ids == (group,)
-    assert policy.read_scopes[1].interaction_types == ("unknown",)
+    assert policy.read_scopes[0].session_ids == (group,)
+    assert policy.read_scopes[0].interaction_types == ("group_chat", "unknown")
+    assert policy.read_scopes[1].session_ids is None
+    assert policy.read_scopes[1].source_session_id == peer
+    assert policy.read_scopes[1].interaction_types == ("group_chat",)
+    assert policy.read_scopes[1].source_platform == "test"
+    assert policy.read_scopes[1].read_only is True
 
 
 def test_group_policy_respects_default_session_filtering_without_fanout():
@@ -369,11 +378,13 @@ def test_group_policy_respects_session_mode_even_when_legacy_flag_false():
 def test_group_policy_isolates_configured_isolated_sessions_both_directions():
     isolated = "test:GroupMessage:secret-group"
     other = "test:GroupMessage:public-group"
+    peer = "test:GroupMessage:peer-group"
     config = _config(
         filtering_settings={
             "memory_scope_mode": "global",
             "use_session_filtering": False,
             "isolated_sessions": isolated,
+            "shared_group_sources": [isolated, other, peer],
         }
     )
 
@@ -381,6 +392,7 @@ def test_group_policy_isolates_configured_isolated_sessions_both_directions():
         config,
         _Event(session_id=isolated),
         persona_id="persona-a",
+        verified_group_sessions=[isolated, other, peer],
     )
     assert isolated_policy.write_scope == isolated
     assert len(isolated_policy.read_scopes) == 1
@@ -391,13 +403,16 @@ def test_group_policy_isolates_configured_isolated_sessions_both_directions():
         config,
         _Event(session_id=other),
         persona_id="persona-a",
+        verified_group_sessions=[isolated, other, peer],
     )
     assert len(other_policy.read_scopes) == 2
-    assert other_policy.read_scopes[0].session_ids is None
-    assert other_policy.read_scopes[0].interaction_types == ("group_chat",)
-    assert other_policy.read_scopes[0].excluded_session_ids == (isolated,)
-    assert other_policy.read_scopes[1].session_ids == (other,)
-    assert other_policy.read_scopes[1].interaction_types == ("unknown",)
+    assert other_policy.read_scopes[0].session_ids == (other,)
+    assert other_policy.read_scopes[0].interaction_types == ("group_chat", "unknown")
+    assert other_policy.read_scopes[1].session_ids is None
+    assert other_policy.read_scopes[1].source_session_id == peer
+    assert other_policy.read_scopes[1].interaction_types == ("group_chat",)
+    assert other_policy.read_scopes[1].excluded_session_ids == (isolated,)
+    assert other_policy.read_scopes[1].read_only is True
 
 
 def test_group_policy_user_mode_stays_non_private_and_single_scope():
@@ -756,12 +771,22 @@ def test_vector_metadata_filter_supports_tuple_interaction_types_and_exclusions(
 
 
 @pytest.mark.asyncio
-async def test_group_recall_fanout_degrades_from_3x_to_1x_isolated_and_2x_shared():
+async def test_group_recall_fanout_degrades_from_3x_to_1x_isolated_and_2x_shared(
+    monkeypatch,
+):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+    from astrbot_plugin_dynamics_memory.core.event_handler_modules import (
+        memory_recall as mr_mod,
+    )
     from astrbot_plugin_dynamics_memory.core.event_handler_modules.memory_recall import (
         MemoryRecall,
     )
+
+    async def _fake_get_persona(_ctx, _ev):
+        return "persona-a"
+
+    monkeypatch.setattr(mr_mod, "get_persona_id", _fake_get_persona)
 
     async def _run_group_recall(filtering_overrides: dict) -> list[dict]:
         calls: list[dict] = []
@@ -778,7 +803,18 @@ async def test_group_recall_fanout_degrades_from_3x_to_1x_isolated_and_2x_shared
         engine = SimpleNamespace(search_memories=_fake_search)
         conv_mgr = SimpleNamespace(
             get_recent_messages=AsyncMock(return_value=[]),
-            get_session_info=AsyncMock(return_value=None),
+            get_session_info=AsyncMock(
+                side_effect=lambda sid: (
+                    SimpleNamespace(platform="aiocqhttp")
+                    if sid
+                    in {
+                        "qq:GroupMessage:group-a",
+                        "qq:GroupMessage:group-b",
+                        "qq:GroupMessage:secret",
+                    }
+                    else None
+                )
+            ),
             store=SimpleNamespace(get_message_count=AsyncMock(return_value=0)),
         )
         context = SimpleNamespace(
@@ -848,20 +884,27 @@ async def test_group_recall_fanout_degrades_from_3x_to_1x_isolated_and_2x_shared
     assert default_calls[0]["interaction_type"] == ("group_chat", "unknown")
     assert "excluded_session_ids" not in default_calls[0]
 
-    # 2. Cross-group enabled with isolated_sessions: 2x (NOT 3x), excluding isolated group
+    # 2. Cross-group allowlist enabled with isolated_sessions: 2x (own + verified peer), excluding isolated group
     shared_calls = await _run_group_recall(
         {
             "use_session_filtering": False,
+            "use_persona_filtering": True,
             "isolated_sessions": "qq:GroupMessage:secret",
+            "shared_group_sources": [
+                "qq:GroupMessage:group-a",
+                "qq:GroupMessage:group-b",
+                "qq:GroupMessage:secret",
+            ],
         }
     )
     assert len(shared_calls) == 2
-    assert shared_calls[0]["session_id"] is None
-    assert shared_calls[0]["interaction_type"] == "group_chat"
-    assert shared_calls[0]["source_platform"] == "qq"
-    assert shared_calls[0]["excluded_session_ids"] == ("qq:GroupMessage:secret",)
-    assert shared_calls[1]["session_id"] == "qq:GroupMessage:group-a"
-    assert shared_calls[1]["interaction_type"] == "unknown"
+    assert shared_calls[0]["session_id"] == "qq:GroupMessage:group-a"
+    assert shared_calls[0]["interaction_type"] == ("group_chat", "unknown")
+    assert shared_calls[1]["session_id"] is None
+    assert shared_calls[1]["source_session_id"] == "qq:GroupMessage:group-b"
+    assert shared_calls[1]["interaction_type"] == "group_chat"
+    assert shared_calls[1]["source_platform"] == "qq"
+    assert shared_calls[1]["excluded_session_ids"] == ("qq:GroupMessage:secret",)
 
 
 def test_unknown_origin_is_private_only_and_cannot_import_group_memory():

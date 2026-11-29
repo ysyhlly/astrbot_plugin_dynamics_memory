@@ -1534,7 +1534,7 @@ class MemoryRecall:
 
     def _can_consolidate_rerank(self) -> bool:
         dual = getattr(self.memory_engine, "dual_route_retriever", None)
-        if dual is not None and callable(
+        if dual is not None and inspect.iscoroutinefunction(
             getattr(dual, "rerank_merged_candidates", None)
         ):
             can_fn = getattr(dual, "_can_post_fusion_rerank", None)
@@ -1546,7 +1546,7 @@ class MemoryRecall:
                 and getattr(doc, "rerank_provider_resolver", None) is not None
             )
         hybrid = getattr(self.memory_engine, "hybrid_retriever", None)
-        if hybrid is not None and callable(
+        if hybrid is not None and inspect.iscoroutinefunction(
             getattr(hybrid, "score_rerank_candidates", None)
         ):
             return bool(
@@ -1641,7 +1641,7 @@ class MemoryRecall:
         max_cross_group_results: int | None = None,
     ) -> list[Any]:
         dual = getattr(self.memory_engine, "dual_route_retriever", None)
-        if dual is not None and callable(
+        if dual is not None and inspect.iscoroutinefunction(
             getattr(dual, "rerank_merged_candidates", None)
         ):
             rerank_fn = dual.rerank_merged_candidates
