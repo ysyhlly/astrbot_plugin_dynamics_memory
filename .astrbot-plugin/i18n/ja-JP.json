@@ -283,6 +283,14 @@
       "temporal_recent_bonus": {
         "description": "直近時間意図ブースト上限",
         "hint": "直近の時間表現を検出した際のみ適用する exp(-0.08*days_old) 加点の上限（0～0.5）。"
+      },
+      "enable_unverified_summary_fallback": {
+        "description": "証拠サイドカー未準備時の要約フォールバックを有効化",
+        "hint": "証拠サイドカーに READY 状態の原文アトムがまだない場合、未検証の要約参考候補として返却することを許可します。無効にすると READY 完了まで厳密に待機します。"
+      },
+      "unverified_summary_fallback_limit": {
+        "description": "要約フォールバック最大件数",
+        "hint": "要約フォールバック発動時に 1 回の検索で返す二次要約参考の最大件数。（許容範囲：1–20）"
       }
     },
     "importance_decay": {
@@ -361,6 +369,14 @@
       "private_shared_group_instance_id": {
         "description": "授权群记忆的机器人实例与人格",
         "hint": "必须与当前激活的人格实例 ID 一致；不匹配时拒绝跨群来源读取。"
+      },
+      "enable_cross_group_recall": {
+        "description": "許可リスト内の同ペルソナ・グループ横断想起を有効化",
+        "hint": "有効にすると、現在のグループが許可リストに含まれ同一プラットフォーム・同一ペルソナの場合のみ、他の許可グループの記憶を読み取り専用で想起します。私聊記憶はグループへ漏洩しません。"
+      },
+      "shared_group_sources": {
+        "description": "グループ横断想起の許可リスト",
+        "hint": "1 行につき 1 つの GroupMessage セッション UMO を指定します。空の場合は private_shared_group_sources を再利用します。"
       }
     },
     "reflection_engine": {
@@ -672,6 +688,20 @@
     "series_runtime_enabled": {
       "description": "Enable memory integration",
       "hint": "Migrate and disable LivingMemory first, then enable and reload this plugin."
+    },
+    "evidence_sidecar": {
+      "per_scope_hourly_limit": {
+        "description": "スコープごとの 1 時間あたり派生上限",
+        "hint": "1 スコープにつき 1 時間にバックグラウンド派生できる証拠アイテムの上限。既定値 60。（許容範囲：1–1000）"
+      },
+      "max_pending_per_scope": {
+        "description": "スコープごとの待機キュー上限",
+        "hint": "1 スコープに滞留できる待機キューの最大件数。超過時は古い未参照項目から削減します。既定値 500。（許容範囲：10–10000）"
+      },
+      "stale_queue_days": {
+        "description": "滞留キュー自動整理日数（日）",
+        "hint": "指定日数を超えて滞留した deferred / owner_wait キュー項目を自動整理します（原文と READY アトムは削除しません）。既定値 7 日。（許容範囲：1–365）"
+      }
     }
   },
   "series_ui": {

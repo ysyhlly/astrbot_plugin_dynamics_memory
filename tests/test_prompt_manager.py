@@ -200,16 +200,16 @@ class TestChatPromptTemplates:
 
     @pytest.mark.parametrize("prompt_id", CHAT_PROMPT_FIELDS)
     def test_chat_prompt_is_compact(self, prompt_id):
-        """每个总结模板 ≤1500 字符（较 2.9.x 原模板减少 ≥50%）。"""
+        """每个总结模板 ≤1850 字符（含时效与取代说明，仍较 2.9.x 原模板精简）。"""
         content = PromptManager("").get_prompt(prompt_id)
-        assert len(content) <= 1500
+        assert len(content) <= 1850
         # 回归保护：模板仍要求“主观回忆”（见 issue 回归测试）。
         assert "主观回忆" in content
         assert "canonical_summary" not in content
 
     @pytest.mark.parametrize("prompt_id", CHAT_PROMPT_FIELDS)
     def test_chat_prompt_keeps_fixed_prefix_before_current_date(self, prompt_id):
-        """固定模板（前缀缓存部分）≤1500 字符，运行期变量只出现在末尾。"""
+        """固定模板（前缀缓存部分）≤1850 字符，运行期变量只出现在末尾。"""
         content = PromptManager("").get_prompt(prompt_id)
         fixed_prefix, marker, runtime = content.partition("# 本次请求")
         assert marker, f"{prompt_id} 缺少 # 本次请求 分界"
@@ -219,7 +219,7 @@ class TestChatPromptTemplates:
         assert runtime.index("{conversation}") < runtime.index("{current_date}")
         assert "# 输出格式" in fixed_prefix
         assert "# 示例" in fixed_prefix
-        assert len(fixed_prefix) <= 1500
+        assert len(fixed_prefix) <= 1850
 
     def test_injection_prompts_are_compact(self):
         """注入头尾文本精简到必要说明，合计 ≤400 字符。"""

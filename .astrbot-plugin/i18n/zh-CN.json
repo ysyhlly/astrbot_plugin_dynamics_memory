@@ -283,6 +283,14 @@
       "temporal_recent_bonus": {
         "description": "近期时间意图提权上限",
         "hint": "仅当识别到近期时间意图（昨天/上次/最近/刚才等）时给予 exp(-0.08*days_old) 近期加成；长期事实与偏好为零惩罚。（允许范围：0–0.5）"
+      },
+      "enable_unverified_summary_fallback": {
+        "description": "启用侧车未就绪时的摘要参考降级",
+        "hint": "当侧车证据视图尚无 READY 原话原子时，允许降级返回明确标注为「记忆摘要参考（非已核验原话）」的候选项，消除常态 items=0。关闭可一键回退为严格等待 READY。"
+      },
+      "unverified_summary_fallback_limit": {
+        "description": "摘要参考降级最大条数",
+        "hint": "触发摘要参考降级时单次最多返回的二级摘要参考条目数。（允许范围：1–20）"
       }
     },
     "importance_decay": {
@@ -361,6 +369,14 @@
       "private_shared_group_instance_id": {
         "description": "授权群记忆的机器人实例与人格",
         "hint": "必须与当前激活的人格实例 ID 一致；不匹配时拒绝跨群来源读取。"
+      },
+      "enable_cross_group_recall": {
+        "description": "允许白名单同角色跨群互通召回",
+        "hint": "开启后，仅当当前群自身位于授权群白名单且同平台同角色时，才只读召回其他授权群记忆；白名单外普通群保持严格单群隔离，私聊记忆永不向群聊泄露。"
+      },
+      "shared_group_sources": {
+        "description": "跨群互通授权群白名单",
+        "hint": "每行填写一个完整、已捕获的 GroupMessage 会话 UMO；留空时默认复用 private_shared_group_sources。仅名单内的同平台同角色群可互读记忆。"
       }
     },
     "reflection_engine": {
@@ -672,6 +688,20 @@
     "series_runtime_enabled": {
       "description": "Enable memory integration",
       "hint": "Migrate and disable LivingMemory first, then enable and reload this plugin."
+    },
+    "evidence_sidecar": {
+      "per_scope_hourly_limit": {
+        "description": "单作用域每小时派生上限",
+        "hint": "单个作用域每小时最多允许后台派生的证据材料条数，默认 60。（允许范围：1–1000）"
+      },
+      "max_pending_per_scope": {
+        "description": "单作用域待派生队列上限",
+        "hint": "单个作用域允许积压的最大待派生队列条数，超限时按最老未命中优先裁剪，默认 500。（允许范围：10–10000）"
+      },
+      "stale_queue_days": {
+        "description": "滞留队列清理天数（天）",
+        "hint": "超过该天数仍滞留的 deferred / owner_wait 队列项将被自动清理（不删原文与 READY 原子），默认 7 天。（允许范围：1–365）"
+      }
     }
   },
   "series_ui": {

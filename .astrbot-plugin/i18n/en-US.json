@@ -283,6 +283,14 @@
       "temporal_recent_bonus": {
         "description": "Recent temporal intent boost cap",
         "hint": "Maximum exp(-0.08*days_old) recency boost applied only when recent temporal intent is detected (0-0.5)."
+      },
+      "enable_unverified_summary_fallback": {
+        "description": "Enable summary fallback when evidence sidecar is not ready",
+        "hint": "When the evidence sidecar has no READY verbatim atoms yet, allow returning clearly labeled summary reference candidates instead of empty recall. Disable to strictly wait for READY evidence."
+      },
+      "unverified_summary_fallback_limit": {
+        "description": "Max summary fallback items",
+        "hint": "Maximum number of secondary summary reference items returned per recall when summary fallback triggers. (Allowed range: 1-20)"
       }
     },
     "importance_decay": {
@@ -361,6 +369,14 @@
       "private_shared_group_instance_id": {
         "description": "授权群记忆的机器人实例与人格",
         "hint": "必须与当前激活的人格实例 ID 一致；不匹配时拒绝跨群来源读取。"
+      },
+      "enable_cross_group_recall": {
+        "description": "Enable allowlisted same-persona cross-group recall",
+        "hint": "When enabled, read-only recall across other allowlisted groups is permitted only if the current group is in the allowlist on the same platform and persona. Non-allowlisted groups stay isolated and private memories never leak to groups."
+      },
+      "shared_group_sources": {
+        "description": "Cross-group shared recall allowlist",
+        "hint": "One full captured GroupMessage session UMO per line; falls back to private_shared_group_sources when empty. Only allowlisted groups on the same platform and persona share read-only memories."
       }
     },
     "reflection_engine": {
@@ -672,6 +688,20 @@
     "series_runtime_enabled": {
       "description": "Enable memory integration",
       "hint": "Migrate and disable LivingMemory first, then enable and reload this plugin."
+    },
+    "evidence_sidecar": {
+      "per_scope_hourly_limit": {
+        "description": "Per-scope hourly derivation limit",
+        "hint": "Maximum number of evidence items derived in the background per scope per hour. Default: 60. (Allowed range: 1-1000)"
+      },
+      "max_pending_per_scope": {
+        "description": "Max pending derivation queue per scope",
+        "hint": "Maximum queued pending items per scope before pruning oldest unreferenced entries. Default: 500. (Allowed range: 10-10000)"
+      },
+      "stale_queue_days": {
+        "description": "Stale queue cleanup threshold (days)",
+        "hint": "Automatically prune deferred or owner_wait queue items older than this many days without deleting source text or READY atoms. Default: 7. (Allowed range: 1-365)"
+      }
     }
   },
   "series_ui": {
