@@ -38,7 +38,7 @@ def _activity_timestamp(raw):
 
 
 PLUGIN = "astrbot_plugin_dynamics_memory"
-_FALLBACK_PLUGIN_VERSION = "0.2.0"
+_FALLBACK_PLUGIN_VERSION = "0.3.0"
 _VERSION_LINE_RE = re.compile(r"^version:\s*['\"]?([^\s'\"#]+)", re.MULTILINE)
 
 

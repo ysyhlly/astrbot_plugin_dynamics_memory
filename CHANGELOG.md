@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.3.0] - 2026-12-01
+
+- **Recall v2.1 混合召回架构**：整合文档 + 原子 + 知识图谱三路并发检索、统一后融合重排与单次批量向量预热、自适应查询改写与原始并行回退，降低延迟并提升命中精度。
+- **白名单同角色跨群只读召回**：新增 `filtering_settings.enable_cross_group_recall` 与 `shared_group_sources` 授权群白名单，同平台同角色群可只读互享带来源前缀的记忆并设跨群槽位上限；非白名单群严格隔离、私聊永不泄露。
+- **证据侧车队列优先级与降级兜底**：新增热/近优先队列与 v3 迁移、`per_scope_hourly_limit` / `max_pending_per_scope` / `stale_queue_days` 限流与清理，以及 `enable_unverified_summary_fallback` 二级摘要降级兜底；补齐 7 项新配置的 4 语言 i18n 文案。
+- **时效 TTL、保守取代与图/原子检索优化**：支持 `temporal_kind`（`evergreen` / `ephemeral_state` / `plan_todo`）与 `valid_until` 自动过期降权、基于候选集白名单的 `superseded_memory_ids` 防幻觉取代、图谱超中心节点度惩罚与原子多作用域主键优化。
+- **Wave 1–3 治理与低内存优化**：落地自助记忆卡与纠错、群文化感知召回、健康治理面板、事件总线话题归档与里程碑纪念桥接、2GB 内存优化及 `series_panels.py` Star stub 修复。
+
 ## [0.2.0] - 2026-11-26
 
 - **正式版发布（GA）**：整合全部 `0.2.0-rc.x` 跨群隔离边界、知识图谱与 SQLite 写锁治理、受管域熔断器与检索优化。
