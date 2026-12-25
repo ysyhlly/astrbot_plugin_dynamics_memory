@@ -1,10 +1,9 @@
 name: astrbot_plugin_dynamics_memory
 display_name: 群间记忆 · Dynamics Memory
-author: ysyhlly, lxfight
-version: 0.3.0
-desc: 群间系列长期记忆与证据库插件：提供完整记忆生命周期、BM25+向量+2D/3D 图谱混合召回、原文证据溯源与来源冲突审查。
+author: ysyhlly
+version: 2.5.2+local.20261226.1
+desc: 群间系列 v2 统一记忆、社交与表达学习及群史记插件：单一证据库与审阅回滚队列、BM25+向量+重排混合召回、人格红线守护与隐私即时隐藏。
 astrbot_version: ">=4.29.4,<5"
-tags: [chat-dynamics, memory, evidence]
-
+tags: [chat-dynamics, memory, learning, chronicle]
 repo: https://github.com/ysyhlly/astrbot_plugin_dynamics_memory
-# source-commit: a707f1002dc12bcabc6f9b6585aacf1e8e262f38
+logo: cover.png

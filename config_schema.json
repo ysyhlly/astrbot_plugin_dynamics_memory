@@ -1,0 +1,3061 @@
+{
+  "version": "2.0",
+  "groups": [
+    {
+      "id": "basic",
+      "title": "基础与权限",
+      "description": "记忆白名单、群聊捕获、会话窗口与跨群隔离策略",
+      "icon": "shield",
+      "items": [
+        {
+          "key": "bot_language",
+          "type": "string",
+          "default": "zh",
+          "label": "机器人回复语言",
+          "hint": "设置插件命令和状态回复的语言。zh=中文（默认），en=English，ru=Русский，ja=日本語。",
+          "tier": "advanced",
+          "options": [
+            "zh",
+            "en",
+            "ru",
+            "ja"
+          ],
+          "planned": true
+        },
+        {
+          "key": "access_control_whitelist_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "启用记忆白名单",
+          "hint": "开启后，仅允许名单中的用户、群组或会话触发记忆捕获、总结、召回和 Agent 记忆工具。名单为空时拒绝所有记忆操作。",
+          "tier": "basic"
+        },
+        {
+          "key": "access_control_allowed_ids",
+          "type": "text",
+          "default": "",
+          "label": "记忆白名单",
+          "hint": "每行填写一个用户 ID、平台:用户 ID、群组 ID 或完整会话 ID；也支持逗号和分号分隔。",
+          "tier": "basic"
+        },
+        {
+          "key": "access_control_disabled_ids",
+          "type": "text",
+          "default": "",
+          "label": "按群禁用名单",
+          "hint": "在未开启白名单时，按行排除指定群组或完整会话 UMO（与群总控矩阵开关联动）。",
+          "tier": "basic"
+        },
+        {
+          "key": "access_control_identity_aliases",
+          "type": "text",
+          "default": "",
+          "label": "用户身份别名",
+          "hint": "每行填写 source=统一名称。source 可使用平台:用户 ID、用户 ID 或当前用户名，例如 telegram:12345=小明。",
+          "tier": "advanced"
+        },
+        {
+          "key": "session_manager_enable_full_group_capture",
+          "type": "bool",
+          "default": true,
+          "label": "捕获群聊所有消息",
+          "hint": "是否捕获群聊中的所有消息（包括非 @Bot 的消息）。开启后群聊中每条消息都会被记录，有助于构建更完整的群聊上下文。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "session_manager_max_sessions",
+          "type": "int",
+          "default": 100,
+          "label": "最大缓存会话数",
+          "hint": "内存中同时保留的最大会话数（LRU 淘汰）。超出后最久未使用的会话从缓存移除，但数据仍保存在数据库中。（允许范围：1–10000）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 10000,
+          "planned": true
+        },
+        {
+          "key": "session_manager_session_ttl",
+          "type": "int",
+          "default": 3600,
+          "label": "会话空闲超时（秒）",
+          "hint": "会话超过此时间无活动后从缓存移除。默认 3600（1 小时）。（允许范围：60–86400）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 60,
+          "max": 86400,
+          "planned": true
+        },
+        {
+          "key": "session_manager_context_window_size",
+          "type": "int",
+          "default": 50,
+          "label": "上下文窗口大小（条）",
+          "hint": "传给 LLM 的最大历史消息条数。越大上下文越丰富，但消耗 token 越多。建议 20-100。（允许范围：1–1000）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 1000,
+          "planned": true
+        },
+        {
+          "key": "session_manager_max_messages_per_session",
+          "type": "int",
+          "default": 1000,
+          "label": "单会话最大历史消息数",
+          "hint": "数据库中每个会话保留的历史消息上限。超过后只会删除已经完成总结的最旧消息，避免丢失未总结上下文。（允许范围：100–10000）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 100,
+          "max": 10000,
+          "planned": true
+        },
+        {
+          "key": "session_manager_hard_max_messages_per_session",
+          "type": "int",
+          "default": 0,
+          "label": "单会话硬性消息上限",
+          "hint": "当会话长期无法完成总结时允许保留的绝对最大消息条数；留空则不设硬上限，设为 100–50000 可防止极长会话无限膨胀。",
+          "tier": "advanced",
+          "step": 100,
+          "min": 100,
+          "max": 50000,
+          "planned": true
+        },
+        {
+          "key": "session_manager_cleanup_batch_size",
+          "type": "int",
+          "default": 50,
+          "label": "历史消息批量清理数量",
+          "hint": "会话历史超过上限后，每次至少尝试删除的旧已总结消息数量。值过小会导致超限后每轮只删少量消息。（允许范围：1–1000）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 1000,
+          "planned": true
+        },
+        {
+          "key": "filtering_settings_use_persona_filtering",
+          "type": "bool",
+          "default": true,
+          "label": "按人格隔离记忆",
+          "hint": "开启后只召回与当前人格相关的记忆，不同人格的记忆互不干扰。",
+          "tier": "basic"
+        },
+        {
+          "key": "filtering_settings_use_session_filtering",
+          "type": "bool",
+          "default": true,
+          "label": "按会话隔离记忆",
+          "hint": "仅在记忆作用域模式为 legacy 时生效。开启后每个会话独立；关闭后不按会话过滤。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "filtering_settings_memory_scope_mode",
+          "type": "string",
+          "default": "legacy",
+          "label": "记忆作用域模式",
+          "hint": "legacy 保持旧版配置；session 按实际会话隔离；user 让同一平台用户跨私聊和群聊共享；global 全局共享。切换模式不会迁移已有记忆，旧记忆仍留在原作用域；如需召回，请执行 /lmem migrate-scope <target> apply。",
+          "tier": "advanced",
+          "options": [
+            "legacy",
+            "session",
+            "user",
+            "global"
+          ],
+          "planned": true
+        },
+        {
+          "key": "filtering_settings_isolated_sessions",
+          "type": "text",
+          "default": "",
+          "label": "强制隔离会话",
+          "hint": "每行填写一个完整会话 ID。这些会话始终使用独立记忆作用域，不受 user、global 或旧版关闭会话过滤设置影响。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "filtering_settings_shared_adapter_ids",
+          "type": "list",
+          "default": [],
+          "label": "互通的适配器",
+          "hint": "",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "filtering_settings_persona_aliases",
+          "type": "text",
+          "default": "",
+          "label": "记忆人格别名",
+          "hint": "每行一个“来源人格=载体人格”，例如 default=wb_natsuume_anan。来源人格下的会话统一以载体人格读写记忆；已有来源人格记忆需迁移到载体人格才能互通。",
+          "tier": "advanced"
+        },
+        {
+          "key": "filtering_settings_enable_group_to_private_recall",
+          "type": "bool",
+          "default": false,
+          "label": "允许私聊读取已授权群聊记忆",
+          "hint": "仅私聊可读取配置的群聊来源；私聊产生的记忆仍只在私聊可见。默认关闭。",
+          "tier": "advanced"
+        },
+        {
+          "key": "filtering_settings_private_shared_group_sources",
+          "type": "text",
+          "default": "",
+          "label": "私聊可读取的群聊来源",
+          "hint": "每行填写一个完整、已捕获的GroupMessage会话UMO；只用于私聊跨源读取。群聊不会读取私聊来源。",
+          "tier": "advanced"
+        },
+        {
+          "key": "filtering_settings_private_shared_group_instance_id",
+          "type": "string",
+          "default": "",
+          "label": "授权群记忆的机器人实例与人格",
+          "hint": "必须与当前激活的人格实例 ID 一致；不匹配时拒绝跨群来源读取。",
+          "tier": "advanced"
+        },
+        {
+          "key": "filtering_settings_enable_cross_group_recall",
+          "type": "bool",
+          "default": true,
+          "label": "允许白名单同角色跨群互通召回",
+          "hint": "开启后，仅当当前群自身位于授权群白名单且同平台同角色时，才只读召回其他授权群记忆；白名单外普通群保持严格单群隔离，私聊记忆永不向群聊泄露。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "filtering_settings_shared_group_sources",
+          "type": "text",
+          "default": "",
+          "label": "跨群互通授权群白名单",
+          "hint": "每行填写一个完整、已捕获的 GroupMessage 会话 UMO；留空时默认复用 private_shared_group_sources。仅名单内的同平台同角色群可互读记忆。",
+          "tier": "advanced",
+          "planned": true
+        }
+      ]
+    },
+    {
+      "id": "models",
+      "title": "多模型路由",
+      "description": "Embedding、Rerank、反思提炼、社交分析与史记生成模型配置",
+      "icon": "cpu",
+      "items": [
+        {
+          "key": "embedding_provider_id",
+          "type": "string",
+          "default": "",
+          "label": "向量模型 Provider ID",
+          "hint": "留空使用核心插件默认向量模型；填写可指定特定向量模型。",
+          "tier": "basic"
+        },
+        {
+          "key": "rerank_provider_id",
+          "type": "string",
+          "default": "",
+          "label": "重排模型 Provider ID",
+          "hint": "留空使用核心插件默认重排模型；填写可指定特定重排模型。",
+          "tier": "basic"
+        },
+        {
+          "key": "provider_settings_llm_provider_id",
+          "type": "string",
+          "default": "",
+          "label": "LLM 模型 ID",
+          "hint": "用于总结对话、评估记忆重要性的大语言模型 ID。留空使用 AstrBot 默认。推荐使用推理能力较强的模型。",
+          "tier": "basic"
+        },
+        {
+          "key": "provider_settings_llm_stream_mode",
+          "type": "string",
+          "default": "auto",
+          "label": "使用流式调用",
+          "hint": "记忆处理调用 LLM 的方式。auto（默认）：优先非流式，遇到“模型不支持非流式请求”错误时自动改用流式；always：始终流式（适用于仅接受 stream=true 的服务）；never：始终非流式（旧行为）。",
+          "tier": "advanced",
+          "options": [
+            "auto",
+            "always",
+            "never"
+          ],
+          "planned": true
+        },
+        {
+          "key": "provider_settings_background_llm_provider_id",
+          "type": "string",
+          "default": "",
+          "label": "后台任务 LLM 模型 ID",
+          "hint": "用于记忆提炼与证据整理的后台模型。留空兼容旧版 llm_provider_id；填写后只使用该 ID，失效时暂停后台处理，不回退到其他模型。建议选择同来源的低思考配置。",
+          "tier": "basic"
+        },
+        {
+          "key": "learning_analysis_provider",
+          "type": "string",
+          "default": "",
+          "label": "分析模型",
+          "hint": "普通聊天模型，用于生成调整提案；不选择 Jev 抉择模型。留空时自动回退继承群间核心共享模型（优先轻量分析模型，其次回复模型），未安装群间核心时回退宿主默认聊天模型。",
+          "tier": "basic"
+        },
+        {
+          "key": "learning_review_provider",
+          "type": "string",
+          "default": "",
+          "label": "审查模型",
+          "hint": "用于独立审查提案，可与分析模型不同。留空时自动回退继承群间核心共享模型（优先轻量分析模型，其次非 Jev 决策模型或回复模型），未安装群间核心时回退宿主默认聊天模型；仅当全部回退均不可用时等待，不自动批准。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "learning_model_timeout",
+          "type": "int",
+          "default": 60,
+          "label": "模型超时（秒）",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_model_max_tokens",
+          "type": "int",
+          "default": 0,
+          "label": "可选输出 Token 上限",
+          "hint": "0 表示自动按任务分层上限（单条审查 768、批量审查/分析 1536）；非零时单条审查最低按 512、批量/分析最低按 1024 保护，仅在提供方支持该参数时透传。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_model_reasoning_effort",
+          "type": "string",
+          "default": "low",
+          "label": "可选思考强度透传",
+          "hint": "默认 low 以抑制结构化 JSON 分类任务的冗长思考输出；留空表示沿用模型默认配置；仅在提供方支持 reasoning_effort 或 extra_body 时透传。",
+          "tier": "advanced",
+          "options": [
+            "",
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ],
+          "planned": true
+        },
+        {
+          "key": "chronicle_llm_provider_id",
+          "type": "string",
+          "default": "",
+          "label": "用于生成群史记/人物传记的 LLM 提供商",
+          "hint": "在 AstrBot 已配置的 LLM 中选择。留空优先继承群间核心共享模型，再回退当前会话默认 LLM",
+          "tier": "basic"
+        },
+        {
+          "key": "chronicle_generation_timeout_sec",
+          "type": "int",
+          "default": 180,
+          "label": "⏱️ [核心与模型] 生成超时（秒）",
+          "hint": "生成群史记/人物传记的 LLM 调用总超时；超时后自动终止并释放生成锁，防止长时间挂起",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "feedback_eval_provider_id",
+          "type": "string",
+          "default": "",
+          "label": "发言效果评估模型 Provider ID",
+          "hint": "用于后台批量评估 Bot 发言效果与提炼表达策略的模型 ID；留空优先复用后台任务模型、分析模型或默认 LLM。",
+          "tier": "basic"
+        }
+      ]
+    },
+    {
+      "id": "recall",
+      "title": "混合召回与融合权重",
+      "description": "BM25/向量融合权重、重排阈值、查询改写与检索缓存参数",
+      "icon": "search",
+      "items": [
+        {
+          "key": "tokenizer",
+          "type": "string",
+          "default": "builtin",
+          "label": "BM25 分词器",
+          "hint": "builtin 零依赖更省内存；jieba 按需延迟加载中文词级分词。",
+          "tier": "basic",
+          "options": [
+            "builtin",
+            "jieba"
+          ],
+          "labels": {
+            "builtin": "内置零依赖（省内存）",
+            "jieba": "Jieba 词级分词"
+          }
+        },
+        {
+          "key": "recall_top_k",
+          "type": "int",
+          "default": 8,
+          "label": "单次混合召回条数",
+          "hint": "注入对话上下文前经混合召回与重排保留的最大记忆条数。",
+          "tier": "basic",
+          "min": 1,
+          "max": 50,
+          "step": 1
+        },
+        {
+          "key": "enable_vectors",
+          "type": "bool",
+          "default": true,
+          "label": "启用向量语义召回",
+          "hint": "开启后将结合向量相似度与 BM25 融合召回。",
+          "tier": "basic"
+        },
+        {
+          "key": "enable_rerank",
+          "type": "bool",
+          "default": true,
+          "label": "启用精排重排序",
+          "hint": "优先调用重排模型，未配置时自动降级本地语境重排。",
+          "tier": "basic"
+        },
+        {
+          "key": "bm25_weight",
+          "type": "float",
+          "default": 0.5,
+          "label": "BM25 稀疏融合权重",
+          "hint": "BM25 与向量融合中 BM25 路的占比（0~1）。",
+          "tier": "basic",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05
+        },
+        {
+          "key": "vector_weight",
+          "type": "float",
+          "default": 0.5,
+          "label": "向量语义融合权重",
+          "hint": "向量路相对权重；与 BM25 权重共同归一化。",
+          "tier": "basic",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05
+        },
+        {
+          "key": "agreement_bonus",
+          "type": "float",
+          "default": 0.15,
+          "label": "双路共识加成",
+          "hint": "BM25 与向量同时命中同一记忆时的最高一致性加分。",
+          "tier": "basic",
+          "min": 0.0,
+          "max": 0.5,
+          "step": 0.01
+        },
+        {
+          "key": "recall_engine_max_k",
+          "type": "int",
+          "default": 10,
+          "label": "主动检索最大数量",
+          "hint": "Agent 主动调用长期记忆检索工具时允许返回的最大记忆条数。用于限制工具单次召回规模，建议 5-10。（允许范围：1–50）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 50
+        },
+        {
+          "key": "recall_engine_min_importance_for_retrieval",
+          "type": "float",
+          "default": 0.0,
+          "label": "召回最低重要性",
+          "hint": "过滤重要性低于该值的记忆。范围 0-1，设为 0 表示不过滤。",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0
+        },
+        {
+          "key": "recall_engine_min_similarity_for_retrieval",
+          "type": "float",
+          "default": 0.45,
+          "label": "召回最低向量相似度",
+          "hint": "过滤向量相似度低于该值的候选；纯关键词命中不受影响。默认 0.45，设为 0 表示不过滤。",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0
+        },
+        {
+          "key": "recall_engine_recent_memory_count",
+          "type": "int",
+          "default": 0,
+          "label": "近期记忆保留数量",
+          "hint": "仅在相关性结果不足单次召回数量时，用当前范围内的近期记忆补位；不再为它们保留固定槽位。默认 0（关闭）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "max": 20,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_recent_memory_max_age_hours",
+          "type": "int",
+          "default": 72,
+          "label": "近期记忆时间窗口（小时）",
+          "hint": "只保留该时间窗口内的近期记忆。默认 72 小时，设为 0 表示不限制时间。（允许范围：0–8760）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "max": 8760,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_memory_type_filter",
+          "type": "string",
+          "default": "all",
+          "label": "记忆类型过滤",
+          "hint": "all 召回全部记忆；event_only 排除可明确识别为纯偏好或纯关系的记忆。旧记录没有类型元数据时保持可召回。",
+          "tier": "advanced",
+          "options": [
+            "all",
+            "event_only"
+          ]
+        },
+        {
+          "key": "recall_engine_fallback_to_vector",
+          "type": "bool",
+          "default": true,
+          "label": "降级到纯向量检索",
+          "hint": "混合检索失败或结果为空时，自动降级为纯向量检索。建议开启。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "recall_engine_rerank_candidates",
+          "type": "int",
+          "default": 20,
+          "label": "重排序候选数量",
+          "hint": "送入 Rerank 模型的融合候选记忆条数，重排序后按绝对概率阈值门控并保留 top_k 条。经 Stage 0 评测锁定的帕累托最优值为 20。（允许范围：2–100）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 2,
+          "max": 100,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_rerank_excerpt_max_chars",
+          "type": "int",
+          "default": 350,
+          "label": "精排输入文本上限（字符）",
+          "hint": "送入 Rerank 模型的单条候选最大字符数（优先保留命中原子与否定/更正限定词）。默认 350 匹配 RTX 3060 BGE-M3 帕累托最优延迟。（允许范围：120–2400）",
+          "tier": "advanced",
+          "step": 10,
+          "min": 120,
+          "max": 2400
+        },
+        {
+          "key": "recall_engine_rerank_post_fusion",
+          "type": "bool",
+          "default": true,
+          "label": "启用三路融合后统一精排",
+          "hint": "开启后文档路/原子路/图谱路并发召回并按父记忆去重后，执行一次统一交叉编码器精排；关闭则回退为文档路内部精排。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "recall_engine_rerank_min_score",
+          "type": "float",
+          "default": 0.6,
+          "label": "精排绝对拒召阈值",
+          "hint": "校准后的绝对相关性概率低于该值将被直接拒召；全部低于阈值时本轮返回空列表（宁缺毋滥）。BGE-M3 标定最优值 0.60，设为 0 表示不拒召。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_rerank_high_confidence_score",
+          "type": "float",
+          "default": 0.85,
+          "label": "精排高置信阈值",
+          "hint": "高于该阈值的强相关记忆可注入至 top_k 上限；位于 [rerank_min_score, rerank_high_confidence_score) 的中置信记忆受中置信条数上限约束。BGE-M3 标定值 0.85。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_rerank_medium_confidence_cap",
+          "type": "int",
+          "default": 3,
+          "label": "中置信注入条数上限",
+          "hint": "当高置信记忆不足时，中置信区间最多允许注入的记忆条数。（允许范围：1–20）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 20,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_rerank_timeout_seconds",
+          "type": "float",
+          "default": 2.5,
+          "label": "精排单次超时（秒）",
+          "hint": "调用 Rerank 服务的最大等待时间，超时自动降级为本地融合分。（允许范围：0.1–30）",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.1,
+          "max": 30.0,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_query_rewrite_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用条件触发快模型查询改写",
+          "hint": "仅在短句（含上下文）、代词指代、引用回复或相对时间表达时触发快模型改写，并与原始查询并行兜底；LLM 主动工具检索不触发改写。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "recall_engine_query_rewrite_provider_id",
+          "type": "string",
+          "default": "",
+          "label": "查询改写快模型 Provider ID",
+          "hint": "用于被动召回查询改写的高速模型 ID（如 cmdcode/deepseek/deepseek-v4.1-flash）。留空时优先复用后台任务模型。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "recall_engine_query_rewrite_timeout_seconds",
+          "type": "float",
+          "default": 1.3,
+          "label": "查询改写硬超时（秒）",
+          "hint": "改写协程的最大等待时间（默认 1.3 秒），超时立即使用已并发预跑的原始查询结果，零尾延迟拖累。（允许范围：0.1–10）",
+          "tier": "advanced",
+          "step": 0.05,
+          "min": 0.1,
+          "max": 10.0,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_enable_unverified_summary_fallback",
+          "type": "bool",
+          "default": true,
+          "label": "启用侧车未就绪时的摘要参考降级",
+          "hint": "当侧车证据视图尚无 READY 原话原子时，允许降级返回明确标注为「记忆摘要参考（非已核验原话）」的候选项，消除常态 items=0。关闭可一键回退为严格等待 READY。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "recall_engine_unverified_summary_fallback_limit",
+          "type": "int",
+          "default": 3,
+          "label": "摘要参考降级最大条数",
+          "hint": "触发摘要参考降级时单次最多返回的二级摘要参考条目数。（允许范围：1–20）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 20,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_atom_vector_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用活跃原子向量检索",
+          "hint": "开启后使用独立 FAISS IndexIDMap (livingmemory_atoms.index) 对活跃 memory_atoms 进行向量+FTS5 混合检索并按父记忆聚合。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "recall_engine_atom_route_weight",
+          "type": "float",
+          "default": 0.35,
+          "label": "原子路融合权重",
+          "hint": "精排降级时原子路分数在三路融合中的权重。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_affinity_session_bonus",
+          "type": "float",
+          "default": 0.04,
+          "label": "同会话亲和微加权",
+          "hint": "精排通过绝对阈值后，命中当前会话的微弱排位加成，不改变拒召判定。（允许范围：0–0.5）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 0.5,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_affinity_speaker_bonus",
+          "type": "float",
+          "default": 0.03,
+          "label": "同发言人亲和微加权",
+          "hint": "精排通过绝对阈值后，命中当前发言人的微弱排位加成，不改变拒召判定。（允许范围：0–0.5）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 0.5,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_affinity_multi_route_bonus",
+          "type": "float",
+          "default": 0.03,
+          "label": "多路共识微加权",
+          "hint": "精排通过绝对阈值后，同时被多条检索路命中的微弱排位加成。（允许范围：0–0.5）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 0.5,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_temporal_recent_bonus",
+          "type": "float",
+          "default": 0.1,
+          "label": "近期时间意图提权上限",
+          "hint": "仅当识别到近期时间意图（昨天/上次/最近/刚才等）时给予 exp(-0.08*days_old) 近期加成；长期事实与偏好为零惩罚。（允许范围：0–0.5）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 0.5,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_fusion_mode",
+          "type": "string",
+          "default": "score",
+          "label": "融合模式",
+          "hint": "双路检索结果的融合方式：score 按归一化分数加权融合（默认）；rrf 使用倒数排名融合。",
+          "tier": "advanced",
+          "options": [
+            "score",
+            "rrf"
+          ],
+          "planned": true
+        },
+        {
+          "key": "recall_engine_recall_candidate_multiplier",
+          "type": "int",
+          "default": 3,
+          "label": "召回候选扩窗倍数",
+          "hint": "融合前每路召回的候选数为 top_k × 该倍数，值越大召回越宽但耗时越高。范围 1–10。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 10,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_injection_method",
+          "type": "string",
+          "default": "extra_user_content",
+          "label": "记忆注入位置",
+          "hint": "记忆以 mark_as_temp 临时片段追加到当前用户消息末尾，由 AstrBot 保存历史时自动过滤，不影响前缀缓存、不写入对话历史。",
+          "tier": "advanced",
+          "options": [
+            "extra_user_content"
+          ],
+          "planned": true
+        },
+        {
+          "key": "recall_engine_auto_remove_injected",
+          "type": "bool",
+          "default": true,
+          "label": "自动清除历史注入残留",
+          "hint": "注入新记忆前自动从请求上下文中移除老版本注入方式残留在对话历史里的记忆片段（新版本注入不会产生残留）。建议开启。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "recall_engine_search_cache_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用短期检索缓存",
+          "hint": "短时间内相同会话和相同查询会复用检索结果，降低连续追问时的 SQLite/FAISS 开销。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "recall_engine_search_cache_ttl_seconds",
+          "type": "float",
+          "default": 45.0,
+          "label": "检索缓存 TTL 秒数",
+          "hint": "缓存保留时间。写入、更新、删除记忆时会自动失效。设为 0 可关闭缓存。（允许范围：0–600）",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.0,
+          "max": 600.0,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_search_cache_max_size",
+          "type": "int",
+          "default": 32,
+          "label": "检索缓存最大条目数",
+          "hint": "限制内存中保留的检索结果数量。超过上限时自动淘汰最久未使用的结果。（允许范围：0–10000）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "max": 10000,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_narrative_hybrid_timeout_seconds",
+          "type": "float",
+          "default": 3.2,
+          "label": "叙事链路可选语义检索预算",
+          "hint": "混合检索与本地历史并行；到期保留本地结果。设 0 禁用语义补充。上层插件的总预算应大于此值。",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.1,
+          "max": 3600.0,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_narrative_local_timeout_seconds",
+          "type": "float",
+          "default": 1.0,
+          "label": "叙事链路本地历史检索预算",
+          "hint": "本地 SQLite/FTS 检索的独立预算。仅召回同来源会话的旧记录，不调用 embedding。",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.1,
+          "max": 3600.0,
+          "planned": true
+        },
+        {
+          "key": "recall_engine_narrative_total_timeout_seconds",
+          "type": "float",
+          "default": 4.5,
+          "label": "叙事召回总预算",
+          "hint": "包含检索与最终校验，最高 7 秒；应小于调用方等待时间。",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.1,
+          "max": 3600.0,
+          "planned": true
+        },
+        {
+          "key": "fusion_strategy_rrf_k",
+          "type": "int",
+          "default": 60,
+          "label": "RRF 融合参数 k",
+          "hint": "值越小越强调排名靠前的结果，值越大融合越平滑。推荐 30-120，默认 60。（允许范围：1–1000）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 1000,
+          "planned": true
+        }
+      ]
+    },
+    {
+      "id": "decay",
+      "title": "重要度衰减与过滤",
+      "description": "时间衰减半衰期、去重合并、定期整理、自动归档与备份策略",
+      "icon": "clock",
+      "items": [
+        {
+          "key": "temporal_weight",
+          "type": "float",
+          "default": 0.12,
+          "label": "时间衰减调制权重",
+          "hint": "时间新鲜度对最终召回得分的调节幅度（0=忽略衰减，1=强时间偏好）。",
+          "tier": "basic",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05
+        },
+        {
+          "key": "decay_half_life_days",
+          "type": "float",
+          "default": 30.0,
+          "label": "默认衰减半衰期（天）",
+          "hint": "全局参考衰减半衰期（天），用于预览与衰减调优。",
+          "tier": "basic",
+          "min": 1.0,
+          "max": 365.0,
+          "step": 1.0
+        },
+        {
+          "key": "importance_decay_decay_rate",
+          "type": "float",
+          "default": 0.005,
+          "label": "每日衰减率",
+          "hint": "每天对记忆重要性的衰减比例。默认 0.005 表示每天降低 0.5%；访问会降低有效衰减率。设为 0 可禁用衰减。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "importance_decay_access_decay_window_days",
+          "type": "float",
+          "default": 30.0,
+          "label": "访问强化窗口(天)",
+          "hint": "在该窗口内被访问过的记忆，会根据访问次数降低有效衰减率。（允许范围：1–3650）",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 1.0,
+          "max": 3650.0,
+          "planned": true
+        },
+        {
+          "key": "importance_decay_access_decay_max_count",
+          "type": "int",
+          "default": 10,
+          "label": "访问强化次数上限",
+          "hint": "达到该访问次数时获得最大衰减保护；超过后不会继续增强。（允许范围：1–10000）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 10000,
+          "planned": true
+        },
+        {
+          "key": "importance_decay_access_count_decay_multiplier",
+          "type": "float",
+          "default": 0.5,
+          "label": "访问次数保留比例",
+          "hint": "每次每日衰减后访问次数按该比例回落，避免旧热点记忆永久不衰减。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "importance_decay_protected_importance_threshold",
+          "type": "float",
+          "default": 0.6,
+          "label": "重要记忆保护阈值",
+          "hint": "重要性达到该值的记忆不参与每日重要性衰减。默认 0.6，保护重要性 60% 以上的记忆。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0
+        },
+        {
+          "key": "backup_settings_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用每日自动备份",
+          "hint": "每日衰减任务执行后自动备份数据库。建议开启。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "backup_settings_keep_days",
+          "type": "int",
+          "default": 7,
+          "label": "备份保留天数",
+          "hint": "每日备份与版本备份的保留天数；版本备份额外只保留最近 2 份，备份总量超过 512 MB 时从最旧开始清理。默认保留 7 天。（允许范围：1–365）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 365,
+          "planned": true
+        },
+        {
+          "key": "forgetting_agent_auto_cleanup_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用每日自动清理",
+          "hint": "每日重要性衰减后自动清理符合条件的旧记忆。",
+          "tier": "advanced"
+        },
+        {
+          "key": "forgetting_agent_auto_archived_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "自动归档而非删除",
+          "hint": "默认开启：自动清理候选会从检索索引移除并保留为 archived 文档，可在 Dashboard 中恢复；关闭后会直接删除。",
+          "tier": "advanced"
+        },
+        {
+          "key": "forgetting_agent_cleanup_days_threshold",
+          "type": "int",
+          "default": 120,
+          "label": "清理天数阈值（天）",
+          "hint": "记忆创建超过该天数后进入清理候选。默认 120 天，需同时满足重要性低于阈值才处理。（允许范围：1–3650）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 3650
+        },
+        {
+          "key": "forgetting_agent_cleanup_importance_threshold",
+          "type": "float",
+          "default": 0.25,
+          "label": "清理重要性阈值",
+          "hint": "重要性低于该值的旧记忆才会被清理。默认 0.25 表示重要性低于 25% 的记忆。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0
+        },
+        {
+          "key": "forgetting_agent_archived_retention_days",
+          "type": "int",
+          "default": 90,
+          "label": "已归档记忆保留天数",
+          "hint": "已归档记忆在彻底删除前的保留天数，设为 0 表示永久保留不自动清理。（允许范围：0–3650）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "max": 3650,
+          "planned": true
+        },
+        {
+          "key": "memory_dedup_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用近重复检测",
+          "hint": "写入总结记忆前，与同会话/同人格的近期记忆比较；相似度达到阈值时合并到已有记忆，而不是新增一条。",
+          "tier": "advanced"
+        },
+        {
+          "key": "memory_dedup_similarity_threshold",
+          "type": "float",
+          "default": 0.92,
+          "label": "相似度阈值",
+          "hint": "触发合并的向量相似度阈值，越高越保守。建议 0.90–0.95。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "memory_dedup_max_candidates",
+          "type": "int",
+          "default": 5,
+          "label": "候选数量",
+          "hint": "每次检测比较的最近记忆条数。（允许范围：1–20）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 20,
+          "planned": true
+        },
+        {
+          "key": "memory_dedup_merge_sources",
+          "type": "bool",
+          "default": true,
+          "label": "保留来源消息",
+          "hint": "合并时把新的来源消息追加到已有记忆，便于回溯与重新总结。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "memory_dedup_max_source_messages",
+          "type": "int",
+          "default": 50,
+          "label": "来源消息上限",
+          "hint": "合并后单条记忆最多保留的来源消息条数。（允许范围：1–500）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 500,
+          "planned": true
+        },
+        {
+          "key": "memory_consolidation_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "启用记忆库定期整合",
+          "hint": "开启后按触发方式自动聚合符合条件的零散记忆。建议在记忆库较大时开启。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "memory_consolidation_trigger",
+          "type": "string",
+          "default": "daily",
+          "label": "触发方式",
+          "hint": "daily=每日定时执行；reflection=每次反思时顺带检查并执行。",
+          "tier": "advanced",
+          "options": [
+            "daily",
+            "reflection"
+          ],
+          "planned": true
+        },
+        {
+          "key": "memory_consolidation_granularity",
+          "type": "string",
+          "default": "session",
+          "label": "聚合粒度",
+          "hint": "session=按同一会话作用域直接聚合；semantic=同一会话作用域内按语义相似度聚类聚合（不跨会话串库）。",
+          "tier": "advanced",
+          "options": [
+            "session",
+            "semantic"
+          ],
+          "planned": true
+        },
+        {
+          "key": "memory_consolidation_keep_original",
+          "type": "string",
+          "default": "archive",
+          "label": "整合后旧记忆的处理",
+          "hint": "archive=归档保留（可从检索索引移除并恢复）；delete=直接删除。",
+          "tier": "advanced",
+          "options": [
+            "archive",
+            "delete"
+          ],
+          "planned": true
+        },
+        {
+          "key": "memory_consolidation_min_memories_per_group",
+          "type": "int",
+          "default": 3,
+          "label": "每组最少记忆数",
+          "hint": "一组中记忆数达到该值才触发整合，避免为少量记忆做无谓的 LLM 调用。（允许范围：2–50）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 2,
+          "max": 50,
+          "planned": true
+        },
+        {
+          "key": "memory_consolidation_min_age_days",
+          "type": "int",
+          "default": 7,
+          "label": "最小记忆年龄（天）",
+          "hint": "只整合创建时间早于该天数的记忆，避免整合还在活跃更新的近期记忆。（允许范围：0–3650）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "max": 3650,
+          "planned": true
+        },
+        {
+          "key": "memory_consolidation_max_importance",
+          "type": "float",
+          "default": 0.5,
+          "label": "最大重要性",
+          "hint": "只整合重要性低于该值的记忆，高重要性记忆保持不变。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "memory_consolidation_max_groups_per_run",
+          "type": "int",
+          "default": 5,
+          "label": "每次最多整合组数",
+          "hint": "限制单次运行整合的组数，避免一次性触发过多 LLM 调用。（允许范围：1–100）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 100,
+          "planned": true
+        },
+        {
+          "key": "memory_consolidation_semantic_similarity_threshold",
+          "type": "float",
+          "default": 0.7,
+          "label": "语义聚类相似度阈值",
+          "hint": "语义聚类模式下，两条记忆相似度达到该值才归为同一组。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        }
+      ]
+    },
+    {
+      "id": "extraction",
+      "title": "记忆提炼与反思",
+      "description": "统一轮次抽取批量、切分窗口、主动回忆工具与证据派生限额",
+      "icon": "sparkles",
+      "items": [
+        {
+          "key": "extraction_batch_size",
+          "type": "int",
+          "default": 12,
+          "label": "单次统一抽取上限",
+          "hint": "每次后台统一抽取最多合并处理的原始发言轮次。",
+          "tier": "basic",
+          "min": 1,
+          "max": 100,
+          "step": 1
+        },
+        {
+          "key": "extraction_min_turns",
+          "type": "int",
+          "default": 4,
+          "label": "自动抽取最少轮次",
+          "hint": "累计达到该条数未抽取发言后，空闲时钟触发单次批量抽取。",
+          "tier": "basic",
+          "min": 1,
+          "max": 50,
+          "step": 1
+        },
+        {
+          "key": "reflection_engine_summary_trigger_rounds",
+          "type": "int",
+          "default": 10,
+          "label": "总结触发轮次",
+          "hint": "累计对话达到该轮次（一问一答为一轮）后触发总结并写入记忆。（允许范围：1–100）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 100,
+          "planned": true
+        },
+        {
+          "key": "reflection_engine_max_segments_per_run",
+          "type": "int",
+          "default": 10,
+          "label": "单次反思最大片段数",
+          "hint": "一次触发最多连续总结多少个按天/空闲切分出的片段。达到上限后停止，剩余积压在下一次触发继续消费。（允许范围：1–50）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 50,
+          "planned": true
+        },
+        {
+          "key": "reflection_engine_window_split_by_day",
+          "type": "bool",
+          "default": true,
+          "label": "按天切分总结窗口",
+          "hint": "开启后跨天对话不再合并进同一条记忆：每次总结只覆盖一天或一个空闲片段，并在同一次触发内按段消费积压。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "reflection_engine_window_split_gap_minutes",
+          "type": "int",
+          "default": 180,
+          "label": "空闲间隔切分（分钟）",
+          "hint": "相邻消息间隔超过该分钟数时只总结最老片段；0 = 不按空闲间隔切分。（允许范围：0–1440）",
+          "tier": "advanced",
+          "step": 10,
+          "min": 0,
+          "max": 1440,
+          "planned": true
+        },
+        {
+          "key": "reflection_engine_include_source_time_tags",
+          "type": "bool",
+          "default": true,
+          "label": "写入来源时间标签",
+          "hint": "根据原始消息时间确定性地写入日期范围，并加入检索摘要；不依赖大模型推断时间。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "reflection_engine_source_retention_importance_threshold",
+          "type": "float",
+          "default": 0.8,
+          "label": "原文保留重要性阈值",
+          "hint": "总结重要性达到该值时，将原始消息独立保存，供详情核验、Agent 深度回溯和重新总结。范围 0-1；设为 1 仅保留满分记忆。",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "reflection_engine_max_messages_per_segment",
+          "type": "int",
+          "default": 120,
+          "label": "单段总结消息上限",
+          "hint": "后续积压继续分段处理；不会因此删除未总结原文。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 2,
+          "max": 1000,
+          "planned": true
+        },
+        {
+          "key": "reflection_engine_llm_total_timeout_seconds",
+          "type": "float",
+          "default": 90,
+          "label": "记忆提炼整次上限（秒，含重试及退避）",
+          "hint": "",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.1,
+          "max": 3600.0,
+          "planned": true
+        },
+        {
+          "key": "reflection_engine_llm_attempt_timeout_seconds",
+          "type": "float",
+          "default": 90,
+          "label": "记忆提炼单次模型尝试上限（秒）",
+          "hint": "",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.1,
+          "max": 3600.0,
+          "planned": true
+        },
+        {
+          "key": "agent_tools_enable_recall_tool",
+          "type": "bool",
+          "default": true,
+          "label": "启用主动回忆工具",
+          "hint": "开启后允许 LLM 工具 memory_recall 主动检索长期记忆与原文证据。",
+          "tier": "basic"
+        },
+        {
+          "key": "agent_tools_enable_agentic_recall_beta",
+          "type": "bool",
+          "default": false,
+          "label": "Beta：自主多轮回忆",
+          "hint": "试验功能，需同时开启上方主动回忆工具。开启后增强 recall_long_term_memory（支持按当前发言人查找、按时间范围过滤、排除已看候选），新增 read_memory_evidence 深读工具，并注入自主回忆规则；搜索与深读共享单请求预算。关闭则恢复旧检索逻辑。保存并成功重载后对新请求生效。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "agent_tools_enable_memorize_tool",
+          "type": "bool",
+          "default": false,
+          "label": "启用主动记忆写入工具",
+          "hint": "开启后允许 LLM 工具 memory_store 主动写入长期记忆（默认关闭，推荐依赖后台统一抽取）。",
+          "tier": "advanced"
+        },
+        {
+          "key": "agent_tools_enable_forget_tool",
+          "type": "bool",
+          "default": false,
+          "label": "启用主动遗忘工具（管理员）",
+          "hint": "开启后注册 forget_long_term_memory，仅管理员可调用；只做可逆归档（软删除），不会物理删除，管理员可从 WebUI 记忆页把状态改回 active 恢复。默认关闭。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "agent_tools_forget_tool_max_memories",
+          "type": "int",
+          "default": 3,
+          "label": "遗忘工具单次最大条数",
+          "hint": "一次工具调用最多归档的记忆条数，超出将被整批拒绝。（允许范围：1–10）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 10,
+          "planned": true
+        },
+        {
+          "key": "agent_tools_forget_tool_cooldown_seconds",
+          "type": "int",
+          "default": 60,
+          "label": "遗忘工具冷却时间（秒）",
+          "hint": "同一会话两次成功归档之间的最小间隔，冷却期内调用会被拒绝；0 = 不限制。（允许范围：0–3600）",
+          "tier": "advanced",
+          "step": 10,
+          "min": 0,
+          "max": 3600,
+          "planned": true
+        },
+        {
+          "key": "agent_tools_agentic_recall_max_calls",
+          "type": "int",
+          "default": 3,
+          "label": "自主回忆最大工具调用次数",
+          "hint": "单次请求内记忆搜索/深读工具共享的最大调用次数，建议 3-6。（允许范围：1–20）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 20,
+          "planned": true
+        },
+        {
+          "key": "agent_tools_agentic_recall_time_budget_seconds",
+          "type": "int",
+          "default": 20,
+          "label": "自主回忆工具耗时预算（秒）",
+          "hint": "从本轮首次记忆工具调用起，记忆工具累计可工作的最长时间，超时后停止检索并基于已有证据回答，建议 10-60。（允许范围：1–300）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 300,
+          "planned": true
+        },
+        {
+          "key": "agent_tools_agentic_recall_max_result_chars",
+          "type": "int",
+          "default": 6000,
+          "label": "自主回忆单次返回长度上限（字符）",
+          "hint": "Beta 记忆工具单次返回内容的最大字符数，超出部分可分页续读，建议 4000-30000。（允许范围：500–100000）",
+          "tier": "advanced",
+          "step": 500,
+          "min": 500,
+          "max": 100000,
+          "planned": true
+        },
+        {
+          "key": "index_rebuild_settings_batch_size",
+          "type": "int",
+          "default": 50,
+          "label": "读取批量",
+          "hint": "每批从 documents 表读取的记忆条数。越大内存峰值越高、失败时影响的条数越多，建议 25-100。（允许范围：1–500）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 500,
+          "planned": true
+        },
+        {
+          "key": "index_rebuild_settings_embedding_batch_size",
+          "type": "int",
+          "default": 8,
+          "label": "Embedding 批量",
+          "hint": "单次 Embedding API 请求包含的文本数量。服务商 TPM 限流严格时继续调小。（允许范围：1–256）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 256,
+          "planned": true
+        },
+        {
+          "key": "index_rebuild_settings_tasks_limit",
+          "type": "int",
+          "default": 1,
+          "label": "Embedding 并发",
+          "hint": "批量 Embedding 内部并发上限。为避免触发 API 限流，默认 1。（允许范围：1–8）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 8,
+          "planned": true
+        },
+        {
+          "key": "index_rebuild_settings_max_retries",
+          "type": "int",
+          "default": 5,
+          "label": "批次重试次数",
+          "hint": "单个 Embedding 批次失败后的最大重试次数。（允许范围：1–8）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 8,
+          "planned": true
+        },
+        {
+          "key": "index_rebuild_settings_retry_base_delay",
+          "type": "float",
+          "default": 30.0,
+          "label": "重试等待秒数",
+          "hint": "批次失败后的指数退避基础等待时间。遇到 429/TPM 限流时会至少等待 30 秒。（允许范围：0–60）",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.0,
+          "max": 60.0,
+          "planned": true
+        },
+        {
+          "key": "index_rebuild_settings_batch_delay",
+          "type": "float",
+          "default": 5.0,
+          "label": "读取批次间隔秒数",
+          "hint": "每个 documents 读取批次之间的额外等待时间，用于主动降低整体重建速率。（允许范围：0–10）",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.0,
+          "max": 10.0,
+          "planned": true
+        },
+        {
+          "key": "index_rebuild_settings_request_delay",
+          "type": "float",
+          "default": 5.0,
+          "label": "Embedding 请求间隔秒数",
+          "hint": "每个 Embedding API 子请求之间的等待时间。频繁触发 429/TPM 时优先增大此项。（允许范围：0–60）",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.0,
+          "max": 60.0,
+          "planned": true
+        },
+        {
+          "key": "index_rebuild_settings_max_failure_ratio",
+          "type": "float",
+          "default": 0.02,
+          "label": "允许失败比例",
+          "hint": "全量向量重建时，失败比例不超过该值才允许切换新索引。0.02 表示最多允许 2% 失败。（允许范围：0–1）",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "evidence_sidecar_per_scope_hourly_limit",
+          "type": "int",
+          "default": 60,
+          "label": "单作用域每小时派生上限",
+          "hint": "单个作用域每小时最多允许后台派生的证据材料条数，默认 60。（允许范围：1–1000）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 1000,
+          "planned": true
+        },
+        {
+          "key": "evidence_sidecar_max_pending_per_scope",
+          "type": "int",
+          "default": 500,
+          "label": "单作用域待派生队列上限",
+          "hint": "单个作用域允许积压的最大待派生队列条数，超限时按最老未命中优先裁剪，默认 500。（允许范围：10–10000）",
+          "tier": "advanced",
+          "step": 10,
+          "min": 10,
+          "max": 10000,
+          "planned": true
+        },
+        {
+          "key": "evidence_sidecar_stale_queue_days",
+          "type": "int",
+          "default": 7,
+          "label": "滞留队列清理天数（天）",
+          "hint": "超过该天数仍滞留的 deferred / owner_wait 队列项将被自动清理（不删原文与 READY 原子），默认 7 天。（允许范围：1–365）",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 365,
+          "planned": true
+        }
+      ]
+    },
+    {
+      "id": "learning",
+      "title": "社交学习与审查",
+      "description": "黑话/习惯/偏好/表达学习、审查模式、好感度与群互动权重",
+      "icon": "users",
+      "items": [
+        {
+          "key": "learning_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用群间学习",
+          "hint": "关闭后停止采集、分析与注入，已保存学习资料保留。",
+          "tier": "basic"
+        },
+        {
+          "key": "impression_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用群友核心印象卡",
+          "hint": "为活跃群友自动提炼 3-5 条核心特点与主观印象小结，并在群聊回复和工具查询中优先注入。",
+          "tier": "basic"
+        },
+        {
+          "key": "impression_min_messages",
+          "type": "int",
+          "default": 20,
+          "label": "建立印象卡最少发言数",
+          "hint": "群友在本群累计发言达到该条数后自动具备建立核心印象卡资格。",
+          "tier": "advanced",
+          "min": 1,
+          "max": 500
+        },
+        {
+          "key": "impression_min_interactions",
+          "type": "int",
+          "default": 3,
+          "label": "建立印象卡最少有效互动数",
+          "hint": "发言总数未达阈值时，与 Bot 有效互动及关联记忆达到该次数也可建立印象卡。",
+          "tier": "advanced",
+          "min": 1,
+          "max": 100
+        },
+        {
+          "key": "impression_refresh_min_delta_msgs",
+          "type": "int",
+          "default": 15,
+          "label": "增量更新最少新增发言数",
+          "hint": "已有印象卡后，群友新增发言达到该条数且超过冷却期时触发增量稳态演进。",
+          "tier": "advanced",
+          "min": 1,
+          "max": 500
+        },
+        {
+          "key": "impression_refresh_cooldown_hours",
+          "type": "float",
+          "default": 24.0,
+          "label": "印象卡增量更新冷却（小时）",
+          "hint": "同一群友两次增量刷新之间的最短间隔，防止偶发打闹冲淡长期稳定印象。",
+          "tier": "advanced",
+          "min": 0.5,
+          "max": 720.0,
+          "step": 0.5
+        },
+        {
+          "key": "impression_refresh_stale_days",
+          "type": "float",
+          "default": 7.0,
+          "label": "印象卡陈旧保底刷新（天）",
+          "hint": "超过该天数且该群友有新发言时触发一次保底增量刷新。",
+          "tier": "advanced",
+          "min": 1.0,
+          "max": 365.0,
+          "step": 1.0
+        },
+        {
+          "key": "impression_max_mentioned",
+          "type": "int",
+          "default": 2,
+          "label": "单轮最多注入被提及群友印象数",
+          "hint": "除当前发言人外，最多额外注入被提及群友的核心印象卡数量。",
+          "tier": "advanced",
+          "min": 0,
+          "max": 8
+        },
+        {
+          "key": "impression_idle_max_per_tick",
+          "type": "int",
+          "default": 1,
+          "label": "空闲时钟单次最多刷新印象卡数",
+          "hint": "每次空闲时钟后台最多调度的印象卡构建/刷新任务数（设为 0 禁用空闲自动刷新）。",
+          "tier": "advanced",
+          "min": 0,
+          "max": 10
+        },
+        {
+          "key": "learning_sessions",
+          "type": "list",
+          "default": [],
+          "label": "生效会话",
+          "hint": "填写完整 UMO（含平台实例和群聊/私聊类型）。留空时自动继承群间核心（Chat Dynamics）的接管群列表；填写后作为显式白名单覆盖继承。若未安装群间核心且留空，则不采集、不注入。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "learning_auto_analyze",
+          "type": "bool",
+          "default": true,
+          "label": "自动生成提案",
+          "hint": "",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "learning_analysis_interval",
+          "type": "int",
+          "default": 600,
+          "label": "分析检查间隔（秒）",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_batch_events",
+          "type": "int",
+          "default": 20,
+          "label": "新增回合达到多少条后分析",
+          "hint": "同一回合的多次回调先合并再计数；少量消息等待一个检查间隔后也会处理。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_analysis_max_rounds_per_cycle",
+          "type": "int",
+          "default": 2,
+          "label": "单周期最大分析轮数",
+          "hint": "每个维护周期最多连续执行的分析轮数；精简输入后单轮可处理约 40+ 回合，默认 2 轮兼顾吞吐与缓存效率。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_automatic_review_batch_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "合并兼容提案的自动初审",
+          "hint": "同一会话、角色、成员和审查策略下，最多合并四条；最早待审提案最多等待五分钟。人工发起的审查和纠正立即处理。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "learning_automatic_review_coalesce_seconds",
+          "type": "float",
+          "default": 15.0,
+          "label": "自动审查短合批窗口（秒）",
+          "hint": "短时间连续到达的非紧急待审提案等待此窗口合批发送；达到单批上限或紧急提案立即处理，设为 0 关闭短窗等待。",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.1,
+          "max": 3600.0,
+          "planned": true
+        },
+        {
+          "key": "learning_style_review",
+          "type": "string",
+          "default": "llm",
+          "label": "群友表达方式审查方式",
+          "hint": "默认LLM审查通过后自动生效，无需人工确认；拒绝或暂缓的资料不生效。可改为人工或LLM初审＋人工确认。",
+          "tier": "advanced",
+          "options": [
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_typing_habit_review",
+          "type": "string",
+          "default": "llm",
+          "label": "群友打字习惯审查方式",
+          "hint": "默认LLM审查通过后自动生效，无需人工确认；拒绝或暂缓的资料不生效。可改为人工或LLM初审＋人工确认。",
+          "tier": "advanced",
+          "options": [
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_preference_review",
+          "type": "string",
+          "default": "llm",
+          "label": "群友喜恶审查方式",
+          "hint": "默认LLM审查通过后自动生效，无需人工确认；拒绝或暂缓的资料不生效。可改为人工或LLM初审＋人工确认。",
+          "tier": "advanced",
+          "options": [
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_expression_example_review",
+          "type": "string",
+          "default": "llm",
+          "label": "原话样例审查方式",
+          "hint": "默认LLM审查通过后自动生效，无需人工确认；拒绝或暂缓的资料不生效。可改为人工或LLM初审＋人工确认。",
+          "tier": "advanced",
+          "options": [
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_jargon_review",
+          "type": "string",
+          "default": "llm_then_human",
+          "label": "群聊黑话审查方式",
+          "hint": "human：人工；llm：LLM 审查通过后自动应用；llm_then_human：LLM 初审后由人工确认。",
+          "tier": "advanced",
+          "options": [
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_relationship_review",
+          "type": "string",
+          "default": "llm_then_human",
+          "label": "社交关系审查方式",
+          "hint": "human：人工；llm：LLM 审查通过后自动应用；llm_then_human：LLM 初审后由人工确认。",
+          "tier": "advanced",
+          "options": [
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_state_review",
+          "type": "string",
+          "default": "llm_then_human",
+          "label": "短期状态审查方式",
+          "hint": "human：人工；llm：LLM 审查通过后自动应用；llm_then_human：LLM 初审后由人工确认。",
+          "tier": "advanced",
+          "options": [
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_decision_guidance_review",
+          "type": "string",
+          "default": "llm_then_human",
+          "label": "决策指导审查方式",
+          "hint": "human：人工；llm：LLM 审查通过后自动应用；llm_then_human：LLM 初审后由人工确认。",
+          "tier": "advanced",
+          "options": [
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_participation_review",
+          "type": "string",
+          "default": "llm_then_human",
+          "label": "接话阈值审查方式",
+          "hint": "human：人工；llm：LLM 审查通过后自动应用；llm_then_human：LLM 初审后由人工确认。",
+          "tier": "advanced",
+          "options": [
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_affection_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用数值好感度",
+          "hint": "沿用无上限经验曲线；100为参照，好感变化按审查方式批准。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "learning_affection_review",
+          "type": "string",
+          "default": "auto",
+          "label": "好感度变化生效方式",
+          "hint": "auto：无需LLM或人工审查，分析得到增减后自动生效；仍保留来源校验、重复证据去重、角色隔离、单日上限与突变复审、变化记录和回滚。",
+          "tier": "advanced",
+          "options": [
+            "auto",
+            "human",
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_affection_auto_review_threshold",
+          "type": "int",
+          "default": 10,
+          "label": "自动好感突变复审阈值",
+          "hint": "affection_review=auto 时，单次经验变化绝对值达到或超过该阈值将自动转入 LLM+人工复审（范围 1-20）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_affection_auto_daily_limit",
+          "type": "int",
+          "default": 25,
+          "label": "自动好感单成员每日累计变化上限",
+          "hint": "affection_review=auto 时，单成员 24 小时内累计经验变动绝对值超出上限的提案将自动转入 LLM+人工复审（范围 1-100）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_jargon_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用黑话词库与按需解释",
+          "hint": "",
+          "tier": "basic"
+        },
+        {
+          "key": "learning_group_relations_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用群友互动分布与关系分析",
+          "hint": "",
+          "tier": "advanced"
+        },
+        {
+          "key": "learning_shared_sentiment_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "复用已运行的共享情感模型",
+          "hint": "可选，不安装模型；未开启时沿用规则证据。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "learning_member_correction_daily_limit",
+          "type": "int",
+          "default": 10,
+          "label": "群友自助纠偏每日上限",
+          "hint": "熟人小群宽松模式：每人每天可通过「/纠正黑话」「/习惯纠偏」提交的待审提案上限（默认 10 次，范围 1-50）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_private_shared_group_sources",
+          "type": "list",
+          "default": [],
+          "label": "私聊可读取的群资料来源",
+          "hint": "完整群 UMO（支持列表或逗号分隔文本）。留空时自动继承群间核心的私聊共享群来源；仅同平台、同角色、当前私聊成员本人的已批准资料和好感度，只读、不合并数值，不从私聊写入群资料。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "learning_scene_learning_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "群内接话场景学习（试验）",
+          "hint": "后台提炼同群通用接话方法，经LLM审查后按场景检索；不改变自身人设，默认关闭。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "learning_scene_disambiguation_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "困难场景补充判断（试验）",
+          "hint": "场景学习开启后，仅不明确的已准入回复额外调用分析模型一次，含排队最多等待5秒。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "learning_scene_pattern_review",
+          "type": "string",
+          "default": "llm",
+          "label": "接话场景审查",
+          "hint": "",
+          "tier": "advanced",
+          "options": [
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_scene_adjustment_review",
+          "type": "string",
+          "default": "llm",
+          "label": "接话反馈调整审查",
+          "hint": "",
+          "tier": "advanced",
+          "options": [
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_expression_style_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "学习群内说话习惯（明显群聊化，试验）",
+          "hint": "保留自身身份和喜恶，学习有证据的口语写法；成员均衡、独立审查，默认关闭。",
+          "tier": "basic"
+        },
+        {
+          "key": "learning_expression_style_review",
+          "type": "string",
+          "default": "llm",
+          "label": "群体表达习惯审查",
+          "hint": "",
+          "tier": "advanced",
+          "options": [
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_expression_adjustment_review",
+          "type": "string",
+          "default": "llm",
+          "label": "表达反馈调整审查",
+          "hint": "",
+          "tier": "advanced",
+          "options": [
+            "llm",
+            "llm_then_human"
+          ],
+          "planned": true
+        },
+        {
+          "key": "learning_reply_projection_budget",
+          "type": "int",
+          "default": 6000,
+          "label": "回复学习材料注入总字符预算",
+          "hint": "单轮回复可注入的学习资料总字符上限（范围 1200-8400）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "learning_max_jargon_per_turn",
+          "type": "int",
+          "default": 4,
+          "label": "单轮回复最多注入黑话条数",
+          "hint": "单轮命中群聊黑话时最多附带的词条数量（范围 1-12）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "learning_retention_days",
+          "type": "int",
+          "default": 30,
+          "label": "原始事件保留天数",
+          "hint": "提案引用证据保留至删除会话学习数据。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_audit_retention_days",
+          "type": "int",
+          "default": 90,
+          "label": "审计与终态提案保留天数",
+          "hint": "审计日志与已拒绝/归档/回滚提案的留存天数（默认 90 天）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_window_days",
+          "type": "int",
+          "default": 30,
+          "label": "群关系：观察窗口（天）",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_growth_scale",
+          "type": "int",
+          "default": 120,
+          "label": "群关系：互动增长尺度",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_pair_daily_budget",
+          "type": "int",
+          "default": 80,
+          "label": "群关系：每对成员每日证据预算",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_activity_daily_cap",
+          "type": "int",
+          "default": 80,
+          "label": "群关系：活跃度每日计分消息数",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_context_window_seconds",
+          "type": "int",
+          "default": 300,
+          "label": "群关系：上下文窗口（秒）",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_max_recent",
+          "type": "int",
+          "default": 80,
+          "label": "群关系：上下文消息条数",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_pair_base_weight",
+          "type": "int",
+          "default": 1,
+          "label": "群关系：同场互动权重",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_mention_weight",
+          "type": "int",
+          "default": 5,
+          "label": "群关系：提及权重",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_same_topic_weight",
+          "type": "float",
+          "default": 0.8,
+          "label": "群关系：同话题权重",
+          "hint": "",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "max": 1.0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_reply_weight",
+          "type": "int",
+          "default": 8,
+          "label": "群关系：引用回复权重",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "learning_relation_at_weight",
+          "type": "int",
+          "default": 5,
+          "label": "群关系：直接提及权重",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "learning_relation_adjacency_weight",
+          "type": "float",
+          "default": 1.5,
+          "label": "群关系：相邻接话权重",
+          "hint": "",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 0.0,
+          "max": 10.0
+        },
+        {
+          "key": "learning_relation_adjacency_window_seconds",
+          "type": "int",
+          "default": 90,
+          "label": "群关系：相邻接话窗口（秒）",
+          "hint": "",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "learning_relation_ambient_tone_scale",
+          "type": "float",
+          "default": 0.15,
+          "label": "群关系：环境语气权重",
+          "hint": "",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "planned": true
+        },
+        {
+          "key": "learning_relation_daily_decay",
+          "type": "float",
+          "default": 0.985,
+          "label": "群关系：每日关系衰减系数",
+          "hint": "",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "planned": true
+        },
+        {
+          "key": "feedback_learning_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用发言效果反馈学习与 RL 素材采集",
+          "hint": "自动追踪 Bot 发言后的群/私聊反应窗口，后台批量评估正负效果与冷场并沉淀闭环表达素材与 RL 训练轨迹。",
+          "tier": "basic"
+        },
+        {
+          "key": "feedback_window_min_seconds",
+          "type": "int",
+          "default": 60,
+          "label": "发言观察窗口最短等待（秒）",
+          "hint": "Bot 发言后至少等待该秒数且达到后续消息数门槛才可提前封窗评估（允许范围：10–600）。",
+          "tier": "advanced",
+          "step": 5,
+          "min": 10,
+          "max": 600
+        },
+        {
+          "key": "feedback_window_max_seconds",
+          "type": "int",
+          "default": 300,
+          "label": "发言观察窗口最长等待（秒）",
+          "hint": "超过该秒数后即使后续消息不足或 0 回复也强制封窗评估（含冷场检测，允许范围：60–3600）。",
+          "tier": "advanced",
+          "step": 10,
+          "min": 60,
+          "max": 3600
+        },
+        {
+          "key": "feedback_window_followup_count",
+          "type": "int",
+          "default": 6,
+          "label": "观察窗口提前封窗后续消息数",
+          "hint": "满足最短等待时间且后续新增至少该数量的用户消息时提前封窗（允许范围：1–30）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 30
+        },
+        {
+          "key": "feedback_eval_batch_size",
+          "type": "int",
+          "default": 5,
+          "label": "发言效果单批评估句数",
+          "hint": "每次后台 LLM 批量评估最多打包的 Bot 发言条数（允许范围：1–15）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 15
+        },
+        {
+          "key": "feedback_eval_custom_rubric",
+          "type": "text",
+          "default": "",
+          "label": "RL 评委补充严格准则",
+          "hint": "可选：追加到 RL 发言效果评委系统提示词末尾的额外严格打分细则（无需改代码即可按群聊或人设收紧评判标准）。",
+          "tier": "advanced"
+        },
+        {
+          "key": "feedback_distill_min_cases",
+          "type": "int",
+          "default": 10,
+          "label": "触发表达策略提炼的最少案例数",
+          "hint": "单个群/角色下累计未提炼的有效评价数达到该阈值后自动提炼本群与跨群表达策略（允许范围：3–100）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 3,
+          "max": 100
+        },
+        {
+          "key": "feedback_lesson_review_mode",
+          "type": "string",
+          "default": "auto",
+          "label": "表达策略生效审查模式",
+          "hint": "auto：通过人格红线与脱敏校验后自动生效并保留版本回滚；review_queue：进入审核队列等待人工审批。",
+          "tier": "basic",
+          "options": [
+            "auto",
+            "review_queue"
+          ],
+          "labels": {
+            "auto": "自动生效（支持版本回滚）",
+            "review_queue": "进入审核队列人工审批"
+          }
+        },
+        {
+          "key": "feedback_cross_group_lessons_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用跨群角色通用表达策略",
+          "hint": "允许同一 persona_id 在严格脱敏（无群名/群友信息/单群黑话）的前提下跨群共享通用表达与避坑策略。",
+          "tier": "basic"
+        },
+        {
+          "key": "feedback_inject_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "回复前注入表达反馈与避坑参考",
+          "hint": "在生成回复前低延迟召回少量高效果正例、避坑反例与表达策略注入上下文，并追踪闭环命中效果。",
+          "tier": "basic"
+        },
+        {
+          "key": "feedback_inject_budget",
+          "type": "int",
+          "default": 1200,
+          "label": "表达反馈注入字符预算",
+          "hint": "单轮回复注入 [expression_feedback] 块的最大字符数（允许范围：200–4000）。",
+          "tier": "advanced",
+          "step": 100,
+          "min": 200,
+          "max": 4000
+        },
+        {
+          "key": "feedback_inject_min_confidence",
+          "type": "float",
+          "default": 0.55,
+          "label": "案例召回最低置信度",
+          "hint": "低于该置信度的未核验自动评估案例不参与回复前注入（允许范围：0.0–1.0）。",
+          "tier": "advanced",
+          "step": 0.05,
+          "min": 0.0,
+          "max": 1.0
+        },
+        {
+          "key": "feedback_inject_cooldown_minutes",
+          "type": "int",
+          "default": 15,
+          "label": "防复读冷却窗口（分钟）",
+          "hint": "同一案例在该分钟数内不重复注入，防止 Bot 机械复读（允许范围：0–1440）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "max": 1440
+        },
+        {
+          "key": "feedback_inject_max_positive",
+          "type": "int",
+          "default": 2,
+          "label": "单轮最多注入正向范例数",
+          "hint": "回复前最多注入的高分正向发言范例条数（允许范围：0–6）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "max": 6
+        },
+        {
+          "key": "feedback_inject_max_negative",
+          "type": "int",
+          "default": 2,
+          "label": "单轮最多注入避坑反例数",
+          "hint": "回复前最多注入的负向避坑诊断及改进示范条数（允许范围：0–6）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "max": 6
+        },
+        {
+          "key": "feedback_inject_max_lessons",
+          "type": "int",
+          "default": 3,
+          "label": "单轮最多注入表达策略条数",
+          "hint": "回复前最多注入的本群/跨群表达策略条数（允许范围：0–8）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "max": 8
+        },
+        {
+          "key": "feedback_max_active_avoid_lessons",
+          "type": "int",
+          "default": 6,
+          "label": "单作用域最多生效避坑（avoid）策略条数",
+          "hint": "限制每个群或跨群通用作用域内最多保留的活跃 avoid 策略条数，超出部分自动按低效/最早归档，防止策略池负面膨胀（允许范围：1–20）。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 1,
+          "max": 20
+        },
+        {
+          "key": "memory_correction_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用引用回复记忆自纠（自纠与第三方转述隔离）",
+          "hint": "当群友引用 Bot 回复并纠正关于自己的事实错误时，自动异步取代旧记忆并保留可回滚审计；涉及第三方的陈述自动降级为低置信度转述并进入冲突审阅队列。",
+          "tier": "basic"
+        },
+        {
+          "key": "memory_correction_link_ttl_days",
+          "type": "float",
+          "default": 14.0,
+          "label": "Bot 回复与注入记忆关联保留天数",
+          "hint": "短周期关联表 bot_reply_memory_links 的保留天数，过期自动清理（允许范围：1–60）。",
+          "tier": "advanced",
+          "step": 1.0,
+          "min": 1.0,
+          "max": 60.0
+        },
+        {
+          "key": "followup_queue_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用轻量自然回访线索队列",
+          "hint": "捕获成员近期低噪时效事件（考试/抽卡/开黑/小约定，TTL 12–72 小时）。群聊严格仅在对方再次发言且 Bot 回复时被动顺口回访；绝不在群聊主动冷启动。",
+          "tier": "basic"
+        },
+        {
+          "key": "followup_min_delay_hours",
+          "type": "float",
+          "default": 12.0,
+          "label": "回访线索最小生效延迟（小时）",
+          "hint": "线索创建后至少等待该小时数才可自然回访（允许范围：12–48）。",
+          "tier": "advanced",
+          "step": 1.0,
+          "min": 12.0,
+          "max": 48.0
+        },
+        {
+          "key": "followup_ttl_hours",
+          "type": "float",
+          "default": 72.0,
+          "label": "回访线索最大有效期（小时）",
+          "hint": "超过该有效期自动过期丢弃，防止翻旧账（允许范围：12–72）。",
+          "tier": "advanced",
+          "step": 1.0,
+          "min": 12.0,
+          "max": 72.0
+        },
+        {
+          "key": "followup_private_proactive_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "允许高熟度私聊超低频主动回访",
+          "hint": "仅针对高熟悉度私聊，在白天合理时段、线索到期且冷却≥72小时时通过 Core Outreach 轻度回访（绝不作用于群聊）。",
+          "tier": "advanced"
+        },
+        {
+          "key": "followup_private_cooldown_hours",
+          "type": "float",
+          "default": 72.0,
+          "label": "私聊主动回访最小冷却（小时）",
+          "hint": "同一私聊会话两次主动回访之间的最小间隔小时数（允许范围：72–720）。",
+          "tier": "advanced",
+          "step": 6.0,
+          "min": 72.0,
+          "max": 720.0
+        },
+        {
+          "key": "feedback_emoji_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用 QQ 真人贴表情反馈加权",
+          "hint": "监听群聊中真人对 Bot 消息的贴表情（group_msg_emoji_like），用于修正冷场误判、动态加减 Reward 并沉淀高价值真人 RL 信号。",
+          "tier": "basic"
+        },
+        {
+          "key": "feedback_emoji_window_hours",
+          "type": "float",
+          "default": 24.0,
+          "label": "贴表情有效回溯窗口（小时）",
+          "hint": "Bot 发言后在该小时数内收到的真人贴表情均会计入对应发言的反馈与 Reward 修正（允许范围：1–168）。",
+          "tier": "advanced",
+          "step": 1.0,
+          "min": 1.0,
+          "max": 168.0
+        },
+        {
+          "key": "feedback_emoji_custom_weights",
+          "type": "text",
+          "default": "",
+          "label": "自定义表情反馈权重表",
+          "hint": "每行填写一条 emoji_id=权重（例如 76=0.25、128078=-0.35）；填 0 表示忽略该表情。未配置时使用内置正/反讽/负向映射。",
+          "tier": "advanced"
+        },
+        {
+          "key": "feedback_trusted_reactor_ids",
+          "type": "text",
+          "default": "",
+          "label": "可信高权重表情评分人（QQ 号）",
+          "hint": "每行或逗号分隔填写主人/管理员 QQ 号；这些成员的贴表情反馈将按下方倍率加权，作为高优先级真人标杆。",
+          "tier": "basic"
+        },
+        {
+          "key": "feedback_trusted_reactor_multiplier",
+          "type": "float",
+          "default": 1.8,
+          "label": "可信评分人表情权重倍率",
+          "hint": "可信评分人贴表情相对于普通群友的权重放大倍数（允许范围：1.0–5.0）。",
+          "tier": "advanced",
+          "step": 0.1,
+          "min": 1.0,
+          "max": 5.0
+        }
+      ]
+    },
+    {
+      "id": "chronicle",
+      "title": "群史记编撰与格式",
+      "description": "群史卷宗、小记/小传/列传门槛、群文化、文风渲染与定时推送",
+      "icon": "book",
+      "items": [
+        {
+          "key": "chronicle_style",
+          "type": "string",
+          "default": "official",
+          "label": "群史与传记默认文风",
+          "hint": "official 正史列传 / gossip 八卦闲聊 / classical 文言小传。",
+          "tier": "basic",
+          "options": [
+            "official",
+            "gossip",
+            "classical"
+          ],
+          "labels": {
+            "official": "正史列传",
+            "gossip": "轻松闲聊",
+            "classical": "文言小传"
+          }
+        },
+        {
+          "key": "chronicle_enable_progress",
+          "type": "bool",
+          "default": true,
+          "label": "生成进度提示",
+          "hint": "开启后在生成过程中发送「⏳ [x/5]」阶段进度提示（长期群史与兼容模式均生效）；关闭可减少刷屏",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_max_reply_chars",
+          "type": "int",
+          "default": 1500,
+          "label": "单条回复最大字符数",
+          "hint": "生成的史记/传记/大事记文本超过此长度时自动合并转发或分段发送",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_use_forward_nodes",
+          "type": "bool",
+          "default": true,
+          "label": "长文本合并转发",
+          "hint": "超长文本（含群史记、史记查看、群大事）优先以 QQ 合并转发（Nodes）方式发送；关闭或平台不支持时改为多段纯文本",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_admin_only",
+          "type": "bool",
+          "default": false,
+          "label": "群史记仅管理员",
+          "hint": "开启后 /群史（/群史记）命令仅管理员可调用；关闭（默认）则任意成员可调用。",
+          "tier": "advanced"
+        },
+        {
+          "key": "chronicle_bio_admin_only",
+          "type": "bool",
+          "default": true,
+          "label": "人物传仅管理员",
+          "hint": "开启（默认）后使用 /小传（/列传 /人物传）查看他人传记仅管理员可调用，成员仍可查看自己的小传；关闭则任意成员可查看他人。",
+          "tier": "advanced"
+        },
+        {
+          "key": "chronicle_days",
+          "type": "int",
+          "default": 7,
+          "label": "群史记时间窗天数",
+          "hint": "生成群史记时回溯的群聊历史天数",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_top_n_bios",
+          "type": "int",
+          "default": 3,
+          "label": "自动传记人数",
+          "hint": "只控制人物附录的展示人数，不限制建档。长期模式按本期已入史贡献选择；兼容模式仍按近期影响力选择。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_golden_quotes",
+          "type": "bool",
+          "default": true,
+          "label": "候选金句",
+          "hint": "长期模式（history_enabled=true）从已入史事件来源摘录挑选候选金句；兼容模式（history_enabled=false，前置条件）与「史记续写」从近期聊天消息挑选金句候选注入提示词。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_relation_arc",
+          "type": "bool",
+          "default": true,
+          "label": "本周关系弧",
+          "hint": "前置条件：需安装 group_relation_analyzer 或兼容社交关系插件；长期模式（history_enabled=true）与兼容模式（history_enabled=false）均可在史记末尾追加「本期关系弧」（自动过滤隐藏成员），数据缺失自动跳过。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_slang",
+          "type": "bool",
+          "default": true,
+          "label": "本周黑话（与群文化联动）",
+          "hint": "与 culture_enabled 联动：长期模式（history_enabled=true）开启 culture_enabled 时自动融合已审核群文化词条；兼容模式（history_enabled=false，前置条件）从长期记忆/结构化结果收集「本周黑话」注入提示词，无素材自动省略。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_history_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用长期群史与人物档案",
+          "hint": "开启后从长期事件库生成群史和人物传；关闭时使用兼容的近期聊天模式。隐私隐藏与恢复始终生效。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_history_allow_groups",
+          "type": "list",
+          "default": [],
+          "label": "长期记录群白名单",
+          "hint": "填写完整 UMO，可通过史记sid获取。空列表记录所有允许的群；非空只记录名单内群。格式错误暂停整理。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_history_block_groups",
+          "type": "list",
+          "default": [],
+          "label": "长期记录群黑名单",
+          "hint": "填写完整 UMO；始终优先于白名单。排除后停止采集、回溯与后台工作，保留已有档案。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_history_batch_size",
+          "type": "int",
+          "default": 200,
+          "label": "每批历史消息上限",
+          "hint": "每批最多200条（可调），同时受12000字素材预算限制；超长消息分段续读。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_history_daily_limit",
+          "type": "int",
+          "default": 20,
+          "label": "每日全局事实抽取任务上限",
+          "hint": "所有群共享（含群文化整理，系统为群史保留一半保底额度）；查阅成文与群年报不占此额度。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_history_bio_points",
+          "type": "int",
+          "default": 12,
+          "label": "⭐ [长期群史] 小传贡献分门槛",
+          "hint": "同时满足独立事件数量；一件重大事件的明确核心贡献可直接晋级小传。",
+          "tier": "basic",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "chronicle_history_bio_events",
+          "type": "int",
+          "default": 3,
+          "label": "小传独立事件门槛",
+          "hint": "同一事件的续记不重复计数。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "chronicle_history_full_points",
+          "type": "int",
+          "default": 40,
+          "label": "列传贡献分门槛",
+          "hint": "与事件数量、经历跨度和重大核心贡献门槛同时满足。",
+          "tier": "basic",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "chronicle_history_full_events",
+          "type": "int",
+          "default": 8,
+          "label": "列传独立事件门槛",
+          "hint": "仅已确认入史的贡献事件参与计算。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "chronicle_history_full_span_days",
+          "type": "int",
+          "default": 90,
+          "label": "列传经历跨度天数",
+          "hint": "首末贡献事件的时间跨度；不把单纯在群时间计为贡献。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "chronicle_history_full_major_core",
+          "type": "int",
+          "default": 2,
+          "label": "列传重大核心贡献次数",
+          "hint": "重要度3、核心角色3的独立事件数量。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0
+        },
+        {
+          "key": "chronicle_culture_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "群文化沿革：梗、黑话与名场面",
+          "hint": "开启后在长期群史允许范围内自动整理群梗并回溯历史，同时作为长期模式下 enable_slang 与群年报「热梗词典」的数据源。与群史共享每日抽取额度，独立保存进度；起源说明、外号及争议需管理员审核。",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_persona_mode",
+          "type": "string",
+          "default": "off",
+          "label": "人格模式",
+          "hint": "生成群史记/人物传记时使用的人格模式。off：使用插件内置默认提示词；core_persona：使用 AstrBot 中指定的人格 ID；custom_prompt：使用下方自定义系统提示词",
+          "tier": "advanced",
+          "options": [
+            "off",
+            "core_persona",
+            "custom_prompt"
+          ],
+          "labels": {
+            "off": "关闭（使用默认系统提示词）",
+            "core_persona": "核心人格（core persona）",
+            "custom_prompt": "自定义提示词"
+          },
+          "planned": true
+        },
+        {
+          "key": "chronicle_persona_id",
+          "type": "string",
+          "default": "",
+          "label": "人格 ID（core_persona 模式）",
+          "hint": "前置条件：需将 persona_mode 设为 core_persona 才生效（默认 off 时忽略），留空时自动继承群间核心共享人格",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_custom_persona_prompt",
+          "type": "text",
+          "default": "",
+          "label": "自定义系统提示词（custom_prompt 模式）",
+          "hint": "前置条件：需将 persona_mode 设为 custom_prompt 才生效（默认 off 时忽略），用于指导 LLM 生成群史记/人物传记",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_prompt_chronicle",
+          "type": "text",
+          "default": "",
+          "label": "群史记自定义提示词",
+          "hint": "留空使用内置中立史官提示词；填写后优先于人格模式作为生成群史记的系统提示词（文风指令仍会追加）",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_prompt_biography",
+          "type": "text",
+          "default": "",
+          "label": "人物传记自定义提示词",
+          "hint": "留空使用内置中立传记作者提示词；填写后优先于人格模式作为生成人物传记的系统提示词",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_render_mode",
+          "type": "string",
+          "default": "t2i",
+          "label": "图片渲染方式",
+          "hint": "群史记、人物传与群年报长图的渲染方式。t2i 使用 AstrBot 系统配置的文转图服务；playwright 需本地安装浏览器；off 关闭图片渲染（纯文本）",
+          "tier": "advanced",
+          "options": [
+            "t2i",
+            "playwright",
+            "off"
+          ],
+          "labels": {
+            "t2i": "AstrBot 文转图 (T2I)",
+            "playwright": "Playwright 本地渲染",
+            "off": "不渲染（纯文本）"
+          },
+          "planned": true
+        },
+        {
+          "key": "chronicle_render_theme",
+          "type": "string",
+          "default": "classic_scroll",
+          "label": "史记与年报渲染主题",
+          "hint": "史记长图、人物传与群年报卡片的视觉主题；命令中可用「主题=古籍|典雅|现代」临时覆盖",
+          "tier": "advanced",
+          "options": [
+            "classic_scroll",
+            "dark_grimoire",
+            "modern_card"
+          ],
+          "labels": {
+            "classic_scroll": "古籍米色（宣纸朱砂书卷）",
+            "dark_grimoire": "深紫典雅（星辉夜卷）",
+            "modern_card": "清爽现代（素白卡片）"
+          },
+          "planned": true
+        },
+        {
+          "key": "chronicle_render_fallback_playwright",
+          "type": "bool",
+          "default": true,
+          "label": "t2i 失败回退 playwright",
+          "hint": "前置条件：仅 render_mode=t2i 时生效。t2i 渲染失败时是否回退到本地 playwright 渲染（未安装浏览器则最终降级为纯文本）",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_t2i_scale",
+          "type": "string",
+          "default": "device",
+          "label": "T2I 截图比例",
+          "hint": "前置条件：仅 render_mode=t2i 时生效。AstrBot 文转图服务截图比例：高分辨率屏幕下 device 更清晰，css 按模板 CSS 尺寸输出",
+          "tier": "advanced",
+          "options": [
+            "device",
+            "css"
+          ],
+          "labels": {
+            "device": "device（高分辨率屏幕更清晰）",
+            "css": "css（按 CSS 尺寸）"
+          },
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_render_cache",
+          "type": "bool",
+          "default": true,
+          "label": "渲染缓存",
+          "hint": "按内容与主题哈希缓存已渲染图片路径，相同内容再次生成直接复用，不重复启动浏览器",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_weekly_push",
+          "type": "bool",
+          "default": false,
+          "label": "启用每周定时推送",
+          "hint": "开启后，将在每周指定时间自动向配置的群聊推送群史记",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_push_weekday",
+          "type": "int",
+          "default": 6,
+          "label": "推送星期",
+          "hint": "前置条件：需开启 enable_weekly_push=true 且配置 push_groups 才生效。0=周一 ... 6=周日，与 APScheduler 的 day_of_week 参数一致",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_push_time",
+          "type": "string",
+          "default": "20:00",
+          "label": "推送时间",
+          "hint": "前置条件：需开启 enable_weekly_push=true 且配置 push_groups 才生效。格式 HH:MM，例如 20:00 表示晚上 8 点推送",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_push_groups",
+          "type": "list",
+          "default": [],
+          "label": "推送目标群聊列表",
+          "hint": "前置条件：需开启 enable_weekly_push=true 才会触发每周自动推送。完整的 UMO 字符串列表，形如 platform:MessageType:id，例如 default:GroupMessage:123456789；可在群内发送「史记sid」获取当前会话 UMO",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_cron_reload",
+          "type": "bool",
+          "default": true,
+          "label": "定时配置热加载",
+          "hint": "前置条件：需开启 enable_weekly_push=true 才生效。每周推送触发时检测 enable_weekly_push / push_groups / push_time / push_weekday 是否变化，变化则自动重新注册定时任务（无需重启）",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_vote",
+          "type": "bool",
+          "default": false,
+          "label": "投票选题",
+          "hint": "开启后启用 史记选题 / 史记选票 / 史记选题公布 三个命令：群成员从候选选题中投票，管理员公布后以获胜主题生成本周史记",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_universe_groups",
+          "type": "list",
+          "default": [],
+          "label": "宇宙史记群列表",
+          "hint": "完整的 UMO 字符串列表；非空时管理员可用 宇宙史记 跨群综合生成一篇史记。可在群内发送「史记sid」获取 UMO",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_biography_days",
+          "type": "int",
+          "default": 30,
+          "label": "人物传记时间窗天数",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）生效；默认长期群史模式读取全部已收录的生涯重要事件。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_max_msgs",
+          "type": "int",
+          "default": 800,
+          "label": "拉取消息上限",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）及「影响力榜 / 史记续写 / 宇宙史记」生效；默认长期群史模式由 history_batch_size 分批采集。单个群聊单次任务最多拉取的历史消息条数",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_max_memories",
+          "type": "int",
+          "default": 80,
+          "label": "拉取记忆上限",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）及「史记续写 / 宇宙史记」生效；默认长期群史模式直接读取已入史事件库。单个群聊单次任务最多拉取的长期记忆条数",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_min_activity_messages",
+          "type": "int",
+          "default": 1,
+          "label": "最小活动消息数",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）生效；默认长期群史模式不以消息量决定是否有值得记的大事。",
+          "tier": "advanced",
+          "step": 1,
+          "min": 0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_influence_w_lm",
+          "type": "float",
+          "default": 0.5,
+          "label": "本期活跃度权重",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）与「影响力榜」生效；默认长期群史模式按入史贡献分评选。本期消息量与活跃天数在影响力排行中的权重",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_influence_w_sl",
+          "type": "float",
+          "default": 0.3,
+          "label": "社交影响力权重",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）与「影响力榜」生效，且需安装 self_learning。self_learning 社交图在本期活跃成员排行中的权重",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_influence_w_ra",
+          "type": "float",
+          "default": 0.2,
+          "label": "关系中心度权重",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）与「影响力榜」生效，且需安装 group_relation_analyzer。关系分析数据在本期活跃成员排行中的权重",
+          "tier": "advanced",
+          "step": 0.01,
+          "min": 0.0,
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_two_phase",
+          "type": "bool",
+          "default": false,
+          "label": "两阶段生成",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）生效；默认长期群史模式直接基于已沉淀事件成文。开启后先生成按天要点摘要，再据摘要成文，长窗口（月/年）下质量更好，但多一次 LLM 调用",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_structured",
+          "type": "bool",
+          "default": false,
+          "label": "结构化输出",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）生效；默认长期群史模式已有独立结构化事件库。先提取结构化事实；选用人设、文风、主题或两阶段时再据事实成文，解析或渲染失败自动回退自由散文",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_gallery",
+          "type": "bool",
+          "default": true,
+          "label": "群友图鉴",
+          "hint": "前置条件：仅兼容模式（history_enabled=false）生效；默认长期群史模式由长期人物档案与群文化系统替代。生成群史记时为影响力 Top-N 群友追加「群友图鉴」分节；关闭则不生成",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_on_this_day_in_push",
+          "type": "bool",
+          "default": true,
+          "label": "随周推附带「那年今日」",
+          "hint": "开启后，每周史记推送当日若恰好存在往年同期的公开群大事或群梗，将低频附带一条「那年今日」历史回顾",
+          "tier": "advanced",
+          "planned": true
+        },
+        {
+          "key": "chronicle_enable_world_keepsake_sync",
+          "type": "bool",
+          "default": true,
+          "label": "史记与重大事件自动上架 3D 小屋纪念品",
+          "hint": "开启后，每当周/月/年群史卷册生成完成或重要度≥3 的群大事审核通过时，自动请求视觉工坊生成拍立得插画并上架至 3D 小屋照片墙/书架，同时广播 milestone_achieved 事件（未安装对应插件时静默跳过）",
+          "tier": "advanced",
+          "planned": true
+        }
+      ]
+    }
+  ]
+}
