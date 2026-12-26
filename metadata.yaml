@@ -6,4 +6,4 @@ desc: 群间系列 v2 统一记忆、社交与表达学习及群史记插件：�
 astrbot_version: ">=4.29.4,<5"
 tags: [chat-dynamics, memory, learning, chronicle]
 repo: https://github.com/ysyhlly/astrbot_plugin_dynamics_memory
-logo: cover.png
+logo: logo.png
