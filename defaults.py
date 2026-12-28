@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 PLUGIN_ID = "dynamics_memory"
-PLUGIN_VERSION = "2.5.2+local.20261226.1"
+PLUGIN_VERSION = "2.5.3"
 API_PREFIX = "/api/dynamics/memory"
 SCHEMA_VERSION = 8
 

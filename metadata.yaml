@@ -1,7 +1,7 @@
 name: astrbot_plugin_dynamics_memory
 display_name: 群间记忆 · Dynamics Memory
 author: ysyhlly
-version: 2.5.2+local.20261226.1
+version: 2.5.3
 desc: 群间系列 v2 统一记忆、社交与表达学习及群史记插件：单一证据库与审阅回滚队列、BM25+向量+重排混合召回、人格红线守护与隐私即时隐藏。
 astrbot_version: ">=4.29.4,<5"
 tags: [chat-dynamics, memory, learning, chronicle]
