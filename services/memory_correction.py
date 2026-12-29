@@ -326,6 +326,7 @@ class MemoryCorrectionService:
             raw_reply = await self.handle.llm.chat(
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
                 system=MEMORY_CORRECTION_SYSTEM_PROMPT, provider_id=self._select_provider_id(),
+                call_type="memory_correction",
                 timeout=_CORRECTION_CHAT_TIMEOUT_S, umo=event.umo,
             )
             parsed = parse_json_object(raw_reply)

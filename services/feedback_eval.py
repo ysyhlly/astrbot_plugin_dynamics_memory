@@ -59,6 +59,7 @@ from .feedback_utils import (
     sanitize_history as _sanitize_history,
 )
 from .learning import LearningService, _clip
+from .runtime_helpers import background_provider
 from .text_utils import build_fts_query, index_text, parse_json_object
 
 logger = logging.getLogger("dynamics_memory.feedback_eval")
@@ -104,13 +105,7 @@ class FeedbackEvalService:
         return lock
 
     def _select_provider_id(self) -> str:
-        return str(
-            self.config.get("feedback_eval_provider_id")
-            or self.config.get("provider_settings_background_llm_provider_id")
-            or self.config.get("learning_analysis_provider")
-            or self.config.get("provider_settings_llm_provider_id")
-            or ""
-        ).strip()
+        return background_provider(self.config, feedback=True)
 
     def _forbidden_phrases(self) -> list[str]:
         try:
@@ -310,8 +305,8 @@ class FeedbackEvalService:
                 raw_reply = await self.handle.llm.chat(
                     self._build_eval_prompt(batch, now), system=sys_prompt + quality.RUBRIC, provider_id=pid,
                     timeout=_EVAL_CHAT_TIMEOUT_S, umo=batch[0]["feedback"].umo,
-                    **({"group_sampling": "feedback_eval", "call_type": "feedback_eval"}
-                       if supports_local(pid, "structured") else {}),
+                    call_type="feedback_eval",
+                    **({"group_sampling": "feedback_eval"} if supports_local(pid, "structured") else {}),
                 )
                 obj = parse_json_object(raw_reply)
                 entries = obj.get("evaluations", [obj])

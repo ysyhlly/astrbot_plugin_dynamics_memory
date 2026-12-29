@@ -6,7 +6,6 @@ import asyncio
 import logging
 import re
 from collections.abc import Sequence
-from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
@@ -16,6 +15,7 @@ from ..defaults import DEFAULT_CONFIG
 from ..models import MemoryRecord, RecallHit
 from ..store import UnifiedMemoryStore
 from ..store.memory_conflicts import candidate_conflicts
+from . import recall_rerank
 from .recall_utils import (
     _CJK_CHAR_RE,
     direct_self_match,
@@ -48,13 +48,11 @@ from .text_utils import (
     context_excerpt,
     format_memory_time_tag,
     has_negation_polarity,
-    scoring_excerpt,
     tokenize,
 )
 from .vector_cache import MemoryVectorCache
 
 logger = logging.getLogger("dynamics_memory.recall")
-_RERANK_UMO = ContextVar("memory_rerank_umo", default="")
 
 _has_negation_polarity = has_negation_polarity
 
@@ -262,62 +260,7 @@ class HybridRecallService:
         self, query: str, hits: list[RecallHit], *, top_k: int | None = None,
         fast_skip: bool = False, force_full: bool = False,
     ) -> list[RecallHit]:
-        """Builtin reranker using SDK LLMGateway.rerank with smart fast-skip, tight timeout, and local fallback."""
-        if not hits:
-            return []
-        limit = max(1, int(top_k or self.config["recall_top_k"]))
-        if not self.config.get("enable_rerank", True):
-            return hits[:limit]
-        excerpt_chars = max(120, int(self.config.get("recall_engine_rerank_excerpt_max_chars", 360) or 360))
-        has_conflicts = any(bool(h.conflicts) for h in hits)
-        fast_skip_enabled = bool(self.config.get("memory_rerank_fast_skip_enabled", True))
-        can_fast_skip = (
-            fast_skip_enabled
-            and not force_full
-            and not has_conflicts
-            and (
-                len(hits) <= 2
-                or (fast_skip and (float(hits[0].score) - float(hits[1].score)) >= 0.12)
-            )
-        )
-        if len(hits) > 1 and not can_fast_skip:
-            docs = [scoring_excerpt(query, h.content, target_chars=excerpt_chars) for h in hits]
-            rerank_pid = str(self.config.get("rerank_provider_id", "")).strip()
-            try:
-                ranked = await self.handle.llm.rerank(
-                    query, docs, top_n=min(limit, len(hits)), provider_id=rerank_pid, timeout=1.2, umo=_RERANK_UMO.get()
-                )
-                if isinstance(ranked, list) and ranked:
-                    reordered: list[RecallHit] = []
-                    seen: set[int] = set()
-                    for item in ranked:
-                        idx = int(item.get("index", -1))
-                        if 0 <= idx < len(hits) and idx not in seen:
-                            seen.add(idx)
-                            hit = hits[idx]
-                            r_score = float(item.get("score", item.get("relevance_score", 0.0)))
-                            hit.rerank_score = round(r_score, 6)
-                            hit.score = round(0.65 * r_score + 0.35 * hit.score, 6)
-                            reordered.append(hit)
-                    for idx, hit in enumerate(hits):
-                        if idx not in seen:
-                            reordered.append(hit)
-                    return reordered[:limit]
-            except RuntimeError:
-                pass
-            except Exception as exc:
-                logger.debug("LLM rerank fallback to local scoring: %s", exc)
-
-        # Deterministic local fallback: token coverage boost on qualifier-preserving excerpt
-        q_terms = set(tokenize(query, remove_stopwords=True))
-        if q_terms:
-            for hit in hits:
-                ex_low = scoring_excerpt(query, hit.content, target_chars=360).casefold()
-                cov = sum(1 for t in q_terms if t in ex_low) / len(q_terms)
-                hit.rerank_score = round(cov, 6)
-                hit.score = round(0.75 * hit.score + 0.25 * cov, 6)
-            hits.sort(key=lambda h: (-h.score, h.memory_id))
-        return hits[:limit]
+        return await recall_rerank.rerank(self, query, hits, top_k=top_k, fast_skip=fast_skip, force_full=force_full)
 
     async def recall(
         self, umo: str, query: str, *, persona_id: str = "", sender_id: str = "", sender_name: str = "",
@@ -325,6 +268,7 @@ class HybridRecallService:
         vector_weight: float | None = None, agreement_bonus: float | None = None,
         temporal_weight: float | None = None, decay_half_life_days: float | None = None,
         use_vector: bool | None = None, use_rerank: bool | None = None, fast_skip: bool | None = None,
+        rerank_status: dict | None = None,
     ) -> list[RecallHit]:
         """Run full slot-mediated hybrid recall: `memory.retriever` -> `memory.reranker` (with speaker augmentation)."""
         limit = max(1, int(top_k or self.config["recall_top_k"]))
@@ -404,6 +348,12 @@ class HybridRecallService:
             if focus_terms:
                 hits = apply_protagonist_weighting(hits, focus_terms, strength=1.0)
 
+        if hits and start_revision != await self.store.arun(lambda: self.store.get_privacy_revision(scopes)):
+            if rerank_status is not None:
+                rerank_status.update(executed=False, reason="sources_changed")
+            return []
+        if rerank_status is not None:
+            rerank_status.update(executed=False, reason="disabled" if use_rerank is False else "no_candidates")
         if hits and (use_rerank is None or use_rerank):
             rerank_k = min(len(hits), candidate_limit)
             is_private = is_private_umo(umo)
@@ -417,11 +367,13 @@ class HybridRecallService:
                 rerank_kw["fast_skip"] = eff_fast_skip
                 rerank_kw["force_full"] = force_full
             # Preserve the external slot signature even when a custom reranker fails over to builtin.
-            token = _RERANK_UMO.set(umo)
+            if rerank_status is not None:
+                rerank_status.update(executed=True, reason="custom_slot")
+            token = recall_rerank.request.set((umo, use_rerank, rerank_status))
             try:
                 reranked = await self.handle.slots.invoke("memory.reranker", rerank_query, hits, **rerank_kw)
             finally:
-                _RERANK_UMO.reset(token)
+                recall_rerank.request.reset(token)
             hits = [h if isinstance(h, RecallHit) else RecallHit(**h) for h in (reranked or hits)]
             if focus_terms:
                 hits = apply_protagonist_weighting(hits, focus_terms, sender_id=focus_sender_id, strength=0.5)

@@ -33,6 +33,7 @@ class FeedbackStore:
 
     def __init__(self, store: UnifiedMemoryStore) -> None:
         self.store = store
+        self.allowed = None
 
     def put_prompt_snapshot(self, kind: str, content: str) -> str:
         text = str(content or "")
@@ -151,7 +152,10 @@ class FeedbackStore:
             (not force_all, "replied_at<=?", ref_now - min_w),
         ))
         matured: list[dict[str, Any]] = []
+        allowed = self.allowed
         for fb in visible_cases(self.store, where, params, accept_umo=accept_umo):
+            if allowed and not allowed(fb.umo, sender_id=fb.target_member_id):
+                continue
             end = min(ref_now, fb.replied_at + max_w)
             next_bot = self.store.fetchone(
                 "SELECT min(replied_at) AS ts FROM utterance_feedback WHERE umo=? AND replied_at>? AND replied_at<=?",
@@ -161,6 +165,8 @@ class FeedbackStore:
                 f"SELECT * FROM evidence WHERE {_WINDOW_FILTER} AND role='user' AND timestamp<=? AND (timestamp>? OR (?>0 AND timestamp=? AND id>?)) ORDER BY timestamp ASC, id ASC LIMIT ?",
                 (fb.umo, fb.persona_id, end, fb.replied_at, fb.bot_evidence_id, fb.replied_at, fb.bot_evidence_id, max(fcap,128)),
             )
+            if allowed:
+                f_rows = [r for r in f_rows if allowed(fb.umo, sender_id=r["sender_id"])]
             elapsed = ref_now - fb.replied_at
             if not force_all and elapsed < max_w and not (elapsed >= min_w and len(f_rows) >= trig_n):
                 continue
@@ -168,7 +174,7 @@ class FeedbackStore:
                 f"SELECT * FROM evidence WHERE {_WINDOW_FILTER} AND (timestamp<? OR (?>0 AND timestamp=? AND id<?) OR (?=0 AND timestamp=?)) ORDER BY timestamp DESC, id DESC LIMIT 5",
                 (fb.umo, fb.persona_id, fb.replied_at, fb.bot_evidence_id, fb.replied_at, fb.bot_evidence_id, fb.bot_evidence_id, fb.replied_at),
             )
-            pre = [{"evidence_id": int(r["id"]), "role": str(r["role"]), "sender_id": str(r["sender_id"]), "sender_name": str(r["sender_name"]), "text": str(r["text"]), "timestamp": float(r["timestamp"])} for r in reversed(p_rows)]
+            pre = [{"evidence_id": int(r["id"]), "role": str(r["role"]), "sender_id": str(r["sender_id"]), "sender_name": str(r["sender_name"]), "text": str(r["text"]), "timestamp": float(r["timestamp"])} for r in reversed(p_rows) if not allowed or allowed(fb.umo, sender_id=r["sender_id"])]
             followups = []
             targets = {str(x) for x in [fb.bot_msg_id,*fb.platform_msg_ids] if x}
             for r in f_rows:

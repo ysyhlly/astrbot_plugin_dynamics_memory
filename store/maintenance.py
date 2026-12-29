@@ -92,5 +92,8 @@ def maintain_memories(store, config, umo):
         if config.get("memory_dedup_enabled", True):
             deduped = _deduplicate(store, conn, umo)
         if archived or deleted or deduped:
+            from .privacy_state import bump_revision
+
+            bump_revision(conn, umo)
             store.bump_vector_version()
     return {"archived": archived, "deleted": deleted, "deduped": deduped}

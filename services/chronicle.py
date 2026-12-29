@@ -26,7 +26,7 @@ from ..models import (
     EvidenceTurn,
     ReviewItem,
 )
-from ..store import ChronicleStore, UnifiedMemoryStore, chronicle_sources, culture_reviews, event_reviews
+from ..store import ChronicleStore, UnifiedMemoryStore, chronicle_sources, culture_reviews, event_reviews, member_events
 from .preference_access import contributors
 
 logger = logging.getLogger("dynamics_memory.chronicle")
@@ -107,18 +107,18 @@ class ChronicleService:
         ):
             return {"status": "excluded"}
         batch_map = {t.id: t for t in batch_turns if not t.hidden and t.umo == umo}
-        raw_eids = raw.get("evidence_ids") if isinstance(raw.get("evidence_ids"), list) else []
-        cited_ids = [eid for item in raw_eids if (eid := _to_int(item)) is not None and eid in batch_map]
-        if not cited_ids:
+        cited_ids = chronicle_sources.citations(raw.get("evidence_ids"))
+        if not cited_ids or not set(cited_ids) <= batch_map.keys():
             raise ValueError("Chronicle event must cite valid evidence_ids from the batch.")
         cited_turns = [batch_map[i] for i in dict.fromkeys(cited_ids)]
         if any(excluded & contributors(t.sender_id, t.metadata) for t in cited_turns):
             return {"status": "excluded"}
         distinct_authors = count_independent_authors(cited_turns)
 
-        risk = bool(raw.get("risk", False)) or kind in {"dispute", "discipline"} or _contains_risk_word(title + detail)
-        positive = False if risk else bool(raw.get("positive", True))
-        corroborated = bool(raw.get("corroborated", False)) and distinct_authors >= 2
+        flags_valid = all(type(raw.get(k, False)) is bool for k in ("risk", "positive", "corroborated"))
+        risk = raw.get("risk", False) is not False or kind in {"dispute", "discipline"} or _contains_risk_word(title + detail)
+        positive = not risk and raw.get("positive", True) is True
+        corroborated = raw.get("corroborated") is True and distinct_authors >= 2
         importance = max(1, min(3, _to_int(raw.get("importance"), 1) or 1))
         participants = [
             {"uid": str(p["uid"]), "role": max(1, min(3, _to_int(p.get("role"), 1) or 1))}
@@ -128,7 +128,11 @@ class ChronicleService:
         if not participants:
             participants = [{"uid": uid, "role": 1} for uid in dict.fromkeys(t.sender_id for t in cited_turns)]
 
-        admitted_directly = corroborated and not risk
+        authors = {t.sender_id for t in cited_turns if t.role == "user" and t.sender_id.strip()}
+        supplied = raw.get("participants", [])
+        grounded = (isinstance(supplied, list) and (not supplied or len(supplied) == len(participants))
+                    and all(p["uid"] in authors for p in participants))
+        admitted_directly = corroborated and not risk and flags_valid and grounded
         event = self.cstore.add_event(
             ChronicleEvent(
                 umo=umo,
@@ -159,7 +163,9 @@ class ChronicleService:
                 payload=event.to_dict(),
                 before={"status": "pending"},
                 evidence_ids=event.evidence_ids,
-                reason="risk_flagged" if risk else "requires_multi_source_or_human_review",
+                reason="risk_flagged" if risk else (
+                    "requires_identity_or_flag_review" if not grounded or not flags_valid
+                    else "requires_multi_source_or_human_review"),
             )
         )
         return {"status": "pending_review", "event": event.to_dict(), "review": review.to_dict()}
@@ -248,6 +254,19 @@ class ChronicleService:
     def evaluate_member_tier(self, umo: str, member_id: str) -> dict[str, Any]:
         """Compute contribution points, span days, and biography tier (小记/小传/列传)."""
         events = self.cstore.list_events(umo, status="admitted", member_id=member_id, limit=200)
+        return self._grade_events(member_id, events)
+
+    def grade_member_page(self, profiles: list[dict[str, Any]]) -> None:
+        rooms: dict[str, set[str]] = {}
+        for profile in profiles:
+            rooms.setdefault(profile["umo"], set()).add(profile["member_id"])
+        events = member_events.for_page(self.cstore, rooms, limit=200)
+        for profile in profiles:
+            uid = profile["member_id"]
+            grade = self._grade_events(uid, events[profile["umo"], uid])
+            profile.update(biography_tier=grade["tier"], points=grade["points"], event_count=grade["event_count"])
+
+    def _grade_events(self, member_id: str, events: list[ChronicleEvent]) -> dict[str, Any]:
         positive_events = [e for e in events if e.positive and e.kind not in {"dispute", "discipline"}]
         points = 0
         major_core = 0
@@ -386,6 +405,7 @@ class ChronicleService:
             text = await self.handle.llm.chat(
                 prompt,
                 system=f"{BIOGRAPHY_SYSTEM_PROMPT}\n{style_note}",
+                call_type="chronicle_biography",
                 provider_id=self._chronicle_provider_id(),
                 umo=umo,
             )
@@ -428,6 +448,7 @@ class ChronicleService:
                 llm_text = await self.handle.llm.chat(
                     prompt,
                     system=f"{VOLUME_SYSTEM_PROMPT}\n{style_note}",
+                    call_type="chronicle_volume",
                     provider_id=self._chronicle_provider_id(),
                     umo=umo,
                 )

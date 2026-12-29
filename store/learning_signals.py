@@ -8,12 +8,15 @@ import time
 
 from ..models import ReviewItem
 from ..services.feedback_quality import FeedbackVisibility
+from ..services.preference_access import contributors
 from ..services.speaker_recall import is_group_umo
+from . import chronicle_sources, trait_sources
 
 DIRECT = re.compile(r"更正|纠正|改口|说错|记错|不对|不是|别再|不要|别叫|确认|确实是|意思是|就是指|请记住|叫我|改成|correction|confirm", re.I)
 
 
 def install(conn):
+    trait_sources.install(conn)
     # Each observation keeps its original evidence and reason. An assigned review
     # is terminal here, even after rejection, archiving or rollback.
     conn.execute("""CREATE TABLE IF NOT EXISTS learning_signals(
@@ -29,14 +32,52 @@ def _canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _sources(store, room, persona, ids, visibility):
-    if not ids or not visibility.evidence(room, persona, set(ids)):
-        raise ValueError("学习候选来源不可用")
-    turns = store.get_evidence_by_ids(room, ids)
-    if (len(turns) != len(ids) or any(t.metadata.get("social_learning_disabled") or t.role != "user"
-                                     or not t.sender_id.strip() for t in turns)):
-        raise ValueError("需要可追溯的成员证据")
-    return turns
+class LearningVisibility(FeedbackVisibility):
+    """Cache compact versions per synchronous review scan, without retaining raw conversations."""
+
+    def prefetch(self, ids):
+        missing = [i for i in ids.difference(self._evidence) if type(i) is int and 0 < i < 2**63]
+        for start in range(0, len(missing), 500):
+            batch = missing[start:start + 500]
+            marks = ",".join("?" for _ in batch)
+            self._evidence.update(dict.fromkeys(batch))
+            for row in self.store.fetchall(f"SELECT * FROM evidence WHERE id IN ({marks}) AND hidden=0", batch):
+                meta = self.store.loads_json(row["metadata_json"])
+                if (chronicle_sources.revoked(meta) or meta.get("social_learning_disabled")
+                        or type(meta.get(trait_sources.EDIT_KEY, 0)) is not int
+                        or self.hidden(row["umo"]) & contributors(row["sender_id"], meta)):
+                    continue
+                turn = self.store._row_to_evidence(row)
+                row["digest"] = trait_sources.snapshot([turn])[str(turn.id)]
+                row["edited"] = meta.get(trait_sources.EDIT_KEY, 0)
+                del row["text"], row["metadata_json"]
+                self._evidence[turn.id] = row
+
+    def available(self, room, persona, ids, *, observed_at=None, payload=None):
+        if not ids or not self.evidence(room, persona, set(ids)):
+            return False
+        rows = [self._evidence[i] for i in ids]
+        if any(r["role"] != "user" or not r["sender_id"].strip() for r in rows):
+            return False
+        if payload is not None and "source_digest" in payload:
+            return payload["source_digest"] == {str(r["id"]): r["digest"] for r in rows}
+        return all(r["edited"] <= (observed_at or 0) * 1_000_000_000 for r in rows)
+
+
+def enqueue_trait(store, trait, *, reason, sources=None):
+    if sources is None:
+        sources = trait_sources.check_sources(
+            store, trait.umo, trait.persona_id, trait.member_id, trait.evidence_ids, category=trait.category,
+        )
+    review = store.enqueue_review(ReviewItem(
+        umo=trait.umo, persona_id=trait.persona_id, domain="learning", kind="learning_trait",
+        title=f"[{trait.category}] {trait.trait_key}", reason=reason, evidence_ids=trait.evidence_ids,
+        payload={
+            "category": trait.category, "member_id": trait.member_id, "trait_key": trait.trait_key,
+            "value": trait.value, "evidence_ids": trait.evidence_ids, "source_digest": sources,
+        },
+    ))
+    return {"status": "pending_review", "review": review.to_dict()}
 
 
 def _enqueue(store, rows, *, individual=False):
@@ -45,11 +86,18 @@ def _enqueue(store, rows, *, individual=False):
     ref = rows[0]
     room, persona = ref["umo"], ref["persona_id"]
     ids = sorted({i for r in rows for i in json.loads(r["evidence_json"])})
-    turns = _sources(store, room, persona, ids, FeedbackVisibility(store))
+    # An aggregate can contain observations made before and after different edits.
+    visibility = LearningVisibility(store)
+    visibility.prefetch(set(ids))
+    if any(not visibility.available(room, persona, json.loads(r["evidence_json"]), observed_at=r["created_at"])
+           for r in rows):
+        raise ValueError("学习候选来源不可用或已变更，请重新提取")
+    turns = store.get_evidence_by_ids(room, ids)
     value = json.loads(ref["value_json"])
     if ref["category"] == "expression_style":
         value["statistics"] = compute_member_balanced_stats(turns)
     payload = dict(category=ref["category"], trait_key=ref["trait_key"], member_id="", value=value, evidence_ids=ids)
+    payload["source_digest"] = trait_sources.snapshot(turns)
     if individual:
         payload["individual_review"] = True
     review = store.enqueue_review(ReviewItem(
@@ -77,16 +125,28 @@ def collect(store, trait, reason):
     with store.transaction() as conn:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
-        visibility = FeedbackVisibility(store)
-        turns = _sources(store, room, persona, ids, visibility)
-        inserted = conn.execute("""INSERT OR IGNORE INTO learning_signals
+        visibility = LearningVisibility(store)
+        observed_at = time.time()
+        if not visibility.available(room, persona, ids, observed_at=observed_at):
+            raise ValueError("学习候选来源不可用或已变更，请重新提取")
+        turns = store.get_evidence_by_ids(room, ids)
+        # A re-extraction after an edit can refresh only an unsubmitted observation.
+        # A prior approval, rejection, or pending review remains terminal for this key.
+        last_edit = max(t.metadata.get(trait_sources.EDIT_KEY, 0) for t in turns)
+        inserted = conn.execute("""INSERT INTO learning_signals
             (umo,persona_id,category,trait_key,value_json,evidence_json,reason,created_at)
-            VALUES (?,?,?,?,?,?,?,?)""", (*key, reason, time.time()))
+            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(umo,persona_id,category,trait_key,value_json,evidence_json)
+            DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at
+            WHERE review_id IS NULL AND created_at*1000000000<?""", (*key, reason, observed_at, last_edit))
         if not inserted.rowcount:
             return {"status": "duplicate"}
         rows = store.fetchall("""SELECT * FROM learning_signals WHERE umo=? AND persona_id=?
-            AND category=? AND trait_key=? AND review_id IS NULL ORDER BY id""", scope)
-        current = rows[-1]
+            AND category=? AND trait_key=? AND review_id IS NULL ORDER BY created_at,id""", scope)
+        visibility.prefetch({i for row in rows for i in json.loads(row["evidence_json"])})
+        rows = [r for r in rows if visibility.available(room, persona, json.loads(r["evidence_json"]),
+                                                       observed_at=r["created_at"])]
+        # On re-extraction the current observation may have an older row ID.
+        current = next(r for r in rows if r["value_json"] == key[4] and r["evidence_json"] == key[5])
         text = reason + _canonical({k: v for k, v in value.items() if k != "applicability"})
         risk = bool(RISK.search(trait.trait_key + text) or DIRECT.search(text)
                     or any(DIRECT.search(t.text) or RISK.search(t.text) for t in turns))
@@ -105,36 +165,34 @@ def collect(store, trait, reason):
             review = _enqueue(store, [current], individual=True)
             count = 1
             if conflict:
-                for previous in rows[:-1]:
-                    try:
-                        _sources(store, room, persona, json.loads(previous["evidence_json"]), visibility)
-                    except ValueError:
+                for previous in rows:
+                    if previous is current:
                         continue
                     _enqueue(store, [previous], individual=True)
                     count += 1
             return {"status": "pending_review", "review": review.to_dict(), "queued": count}
-        valid = []
-        combined = set()
-        for row in rows:
-            refs = json.loads(row["evidence_json"])
-            try:
-                _sources(store, room, persona, refs, visibility)
-            except ValueError:
-                continue
-            valid.append(row)
-            combined.update(refs)
+        combined = {i for row in rows for i in json.loads(row["evidence_json"])}
         if len(combined) < 2:
             return {"status": "accumulating", "signal_id": current["id"]}
-        review = _enqueue(store, valid)
+        review = _enqueue(store, rows)
         return {"status": "pending_review", "review": review.to_dict()}
 
 
 def validate_review(store, item):
+    payload = item.payload
+    refs = payload.get("evidence_ids", item.evidence_ids)
+    if (refs != item.evidence_ids or payload.get("umo", item.umo) != item.umo
+            or payload.get("persona_id", item.persona_id) != item.persona_id):
+        raise ValueError("学习提案与原始证据不一致")
+    expected = payload.get("source_digest")
+    if "source_digest" in payload and not isinstance(expected, dict):
+        raise ValueError("学习提案缺少有效的证据版本")
+    trait_sources.check_sources(store, item.umo, item.persona_id, payload.get("member_id", ""), refs,
+                                expected=expected, category=payload.get("category"), legacy=expected is None)
     rows = store.fetchall("SELECT * FROM learning_signals WHERE review_id=?", (item.id,))
     if not rows:
         return
     refs = sorted({i for r in rows for i in json.loads(r["evidence_json"])})
-    payload = item.payload
     value = dict(payload["value"])
     if payload["category"] == "expression_style":
         value.pop("statistics", None)
@@ -143,7 +201,8 @@ def validate_review(store, item):
                    or r["category"] != payload["category"] or r["trait_key"] != payload["trait_key"]
                    or r["value_json"] != _canonical(value) for r in rows)):
         raise ValueError("聚合候选与证据不一致")
-    _sources(store, item.umo, item.persona_id, refs, FeedbackVisibility(store))
+    if not LearningVisibility(store).available(item.umo, item.persona_id, refs, payload=payload):
+        raise ValueError("学习候选来源已失效")
 
 
 def status(store, q):
@@ -166,10 +225,11 @@ def status(store, q):
     rows = store.fetchall(f"""SELECT id,persona_id,category,evidence_json,created_at FROM learning_signals
         WHERE {where} AND review_id IS NULL AND id>? ORDER BY id LIMIT 51""", (*params, cursor))
     items = []
-    visibility = FeedbackVisibility(store)
+    visibility = LearningVisibility(store)
+    visibility.prefetch({i for row in rows[:50] for i in json.loads(row["evidence_json"])})
     for r in rows[:50]:
         ids = json.loads(r["evidence_json"])
-        available = visibility.evidence(room, r["persona_id"], set(ids))
+        available = visibility.available(room, r["persona_id"], ids, observed_at=r["created_at"])
         items.append(dict(id=r["id"], persona_id=r["persona_id"], category=r["category"], available=available,
                           evidence=len(ids) if available else 0, created_at=r["created_at"]))
     return dict(**stats, **waiting, items=items, cursor=items[-1]["id"] if len(rows) > 50 else 0)

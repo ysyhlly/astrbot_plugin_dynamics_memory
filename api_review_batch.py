@@ -40,6 +40,8 @@ def batch_scopes(q, ids):
 def decide_batch(store, extraction, action, actor, rooms, invalid):
     processed, failed, succeeded_ids = [], [], []
     decide = extraction.approve_review if action == "approve" else extraction.reject_review
+    visibility = None
+    prior = None
     for rid, expected in rooms.items():
         room = expected
         try:
@@ -52,13 +54,19 @@ def decide_batch(store, extraction, action, actor, rooms, invalid):
                 if not item or (expected and item.umo != expected):
                     raise ValueError("审核会话冲突：条目不存在或已不属于确认的会话。")
                 room = item.umo
-                review_board.require_batch(store, rid)
+                # Detect both external commits and interleaved edits on our own connection.
+                version = (conn.execute("PRAGMA data_version").fetchone()[0], conn.total_changes)
+                if prior != version:
+                    visibility = review_board.LearningVisibility(store)
+                review_board.require_batch(store, rid, visibility, chronicle_store=extraction.chronicle.cstore)
                 if rid in invalid:
                     raise ValueError(invalid[rid])
                 result = decide(rid, actor=actor)
+                prior = (version[0], conn.total_changes) if item.domain == "learning" else None
             processed.append(result)
             succeeded_ids.append(rid)
         except Exception as exc:
+            prior = None
             failed.append({"review_id": rid, "umo": room, "error": str(exc) or "审核失败"})
     return {
         "action": action, "processed": processed, "failed": failed, "succeeded_ids": succeeded_ids,

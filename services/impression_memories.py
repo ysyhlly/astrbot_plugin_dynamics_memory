@@ -57,9 +57,8 @@ def _score_member_memory(
     return score, excerpt, ev_ids
 
 
-def select_memories(store, umo, mid, mem_rows, name_idents, ident_cf_set, names):
-    """Return personal excerpts and only their first-party evidence."""
-    sample_ev_ids = []
+def select_memories(store, umo, mid, mem_rows, name_idents, ident_cf_set, names, sources):
+    """Require personal attribution but retain every source used by each excerpt."""
     linked_ids = list({eid for row in mem_rows for eid in _loads_list(row.get("evidence_ids_json"), as_int=True)})
     by_author = set()
     for offset in range(0, len(linked_ids), 400):
@@ -92,18 +91,13 @@ def select_memories(store, umo, mid, mem_rows, name_idents, ident_cf_set, names)
     ]
     scored_mems.sort(key=lambda x: (-x[0], -x[1]))
     chosen_mems, seen_mem, old_cutoff = [], set(), time.time() - 14.0 * 86400.0
-    for _, _, atype, ex, m_eids in scored_mems:
-        if len(chosen_mems) >= 10:
-            break
-        if ex.casefold() not in seen_mem:
-            seen_mem.add(ex.casefold())
-            chosen_mems.append(f"[{atype}] {ex}")
-            sample_ev_ids.extend([i for i in m_eids if i in by_author][:2])
-    for _, cts, atype, ex, m_eids in scored_mems:
-        if len(chosen_mems) >= 14:
-            break
-        if 0 < cts < old_cutoff and ex.casefold() not in seen_mem:
-            seen_mem.add(ex.casefold())
-            chosen_mems.append(f"[{atype}·历史] {ex}")
-            sample_ev_ids.extend([i for i in m_eids if i in by_author][:2])
-    return chosen_mems, sample_ev_ids
+    for limit, suffix in ((10, ""), (14, "·历史")):
+        for _, cts, atype, ex, m_eids in scored_mems:
+            if len(chosen_mems) >= limit:
+                break
+            if suffix and not 0 < cts < old_cutoff:
+                continue
+            if ex.casefold() not in seen_mem and sources.include(m_eids):
+                seen_mem.add(ex.casefold())
+                chosen_mems.append(f"[{atype}{suffix}] {ex}")
+    return chosen_mems

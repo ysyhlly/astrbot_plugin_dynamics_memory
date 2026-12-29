@@ -13,7 +13,7 @@ from chat_dynamics.sdk import SQLiteStore
 
 from ..defaults import SCHEMA_VERSION
 from ..models import EvidenceTurn, LearningTrait, MemoryRecord, ReviewItem, compute_ttl
-from . import privacy_state, source_checks
+from . import privacy_state, source_checks, trait_sources
 from .feedback_store import FeedbackStore
 from .maintenance import sync_memory_index
 from .memory_conflicts import snapshot_review
@@ -196,7 +196,10 @@ class UnifiedMemoryStore(SQLiteStore):
             changed = text is not None and text[:4000] != row["text"]
             if changed:
                 source_checks.hold(conn, row)
-                conn.execute("UPDATE evidence SET text=? WHERE id=?", (text[:4000], int(evidence_id)))
+                # An edit followed by restoring the original words is still a new source version.
+                conn.execute("""UPDATE evidence SET text=?, metadata_json=json_set(
+                    metadata_json, ?, ?) WHERE id=?""",
+                    (text[:4000], f"$.{trait_sources.EDIT_KEY}", time.time_ns(), int(evidence_id)))
                 conn.execute("DELETE FROM evidence_fts WHERE evidence_id = ?", (int(evidence_id),))
                 fts_text = indexed_tokens or text
                 if fts_text.strip():
@@ -358,8 +361,10 @@ class UnifiedMemoryStore(SQLiteStore):
     def delete_memory(self, memory_id: int) -> bool:
         with self.transaction() as conn:
             conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (int(memory_id),))
-            cur = conn.execute("DELETE FROM memories WHERE id = ?", (int(memory_id),))
-            deleted = bool(cur.rowcount)
+            row = conn.execute("SELECT umo FROM memories WHERE id=?", (int(memory_id),)).fetchone()
+            deleted = bool(conn.execute("DELETE FROM memories WHERE id=?", (int(memory_id),)).rowcount)
+            if deleted:
+                privacy_state.bump_revision(conn, row["umo"])
         if deleted:
             self._vector_version += 1
         return deleted

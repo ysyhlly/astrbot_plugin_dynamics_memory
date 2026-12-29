@@ -13,8 +13,8 @@ from ..defaults import (
     PERSONA_REDLINE_POLICY,
 )
 from ..models import EvidenceTurn, LearningTrait, ReviewItem
-from ..store import UnifiedMemoryStore
-from ..store.learning_signals import collect
+from ..store import UnifiedMemoryStore, trait_sources
+from ..store.learning_signals import collect, enqueue_trait
 from .address_preferences import current, impression_head
 from .learning_reviews import locked_review, undo_approval
 from .member_identity import PREVIEW_USER
@@ -328,27 +328,6 @@ class LearningService:
         saved = self.store.get_setting("persona_redlines", {}) or {}
         return tuple(str(p).strip() for p in (saved.get("custom_phrases") or []) if str(p).strip())
 
-    def _enqueue_trait_review(self, trait: LearningTrait, *, reason: str) -> dict[str, Any]:
-        review = self.store.enqueue_review(
-            ReviewItem(
-                umo=trait.umo,
-                persona_id=trait.persona_id,
-                domain="learning",
-                kind="learning_trait",
-                title=f"[{trait.category}] {trait.trait_key}",
-                payload={
-                    "category": trait.category,
-                    "member_id": trait.member_id,
-                    "trait_key": trait.trait_key,
-                    "value": trait.value,
-                    "evidence_ids": trait.evidence_ids,
-                },
-                evidence_ids=trait.evidence_ids,
-                reason=reason,
-            )
-        )
-        return {"status": "pending_review", "review": review.to_dict()}
-
     def create_manual_trait(
         self,
         *,
@@ -376,7 +355,7 @@ class LearningService:
         if auto_approve:
             saved, _ = self.store.upsert_trait(trait, reason=reason, actor=actor, insert_only=insert_only)
             return {"status": "active", "trait": saved.to_dict()}
-        return self._enqueue_trait_review(trait, reason=reason or self.get_redlines()["policy"])
+        return enqueue_trait(self.store, trait, reason=reason or self.get_redlines()["policy"])
 
     def update_trait(
         self, trait_id: int, *,
@@ -422,8 +401,15 @@ class LearningService:
         if not clean_eids or len(valid_turns) != len(clean_eids) or any(t.persona_id not in ("", persona_id) for t in valid_turns):
             raise ValueError("Missing or out-of-scope learning evidence.")
         checked_value = validate_persona_redlines(category, trait_key, value, extra_forbidden=self._extra_forbidden())
-        if category in {"typing_habit", "preference", "relationship", "impression"} and not member_id:
-            member_id = valid_turns[0].sender_id
+        member_id = str(member_id or "").strip()
+        if category in {"typing_habit", "preference", "relationship", "impression"}:
+            authors = {t.sender_id.strip() for t in valid_turns if t.role == "user" and t.sender_id.strip()}
+            if not member_id:
+                if len(authors) != 1:
+                    raise ValueError("请明确学习特质对应的成员，无法从证据唯一确定作者")
+                member_id = next(iter(authors))
+            if category in {"typing_habit", "preference"} and member_id not in authors:
+                raise ValueError("需要该成员本人的发言证据")
         if category in {"slang", "expression_style"} and member_id:
             raise ValueError("Member proposals cannot become group traits")
         if category == "expression_style":
@@ -437,7 +423,8 @@ class LearningService:
         if auto_approve:
             saved, _ = self.store.upsert_trait(trait, reason=reason or "auto", actor="system")
             return {"status": "active", "trait": saved.to_dict()}
-        return self._enqueue_trait_review(trait, reason=reason or PERSONA_REDLINE_POLICY)
+        return enqueue_trait(self.store, trait, reason=reason or PERSONA_REDLINE_POLICY,
+                             sources=trait_sources.snapshot(valid_turns))
 
     def apply_review(self, review: ReviewItem, *, actor: str = "admin") -> LearningTrait:
         with locked_review(self.store, review, "pending"):
@@ -489,7 +476,7 @@ class LearningService:
         raw_max_jargon = cfg.get("learning_max_jargon_per_turn")
         max_jargon = max(0, 4 if raw_max_jargon is None or raw_max_jargon == "" else int(raw_max_jargon))
         budget = max(200, int(cfg.get("learning_reply_projection_budget", 4000) or 4000))
-        traits = self.store.list_traits(umo, persona_id=persona_id, status="active")
+        traits = self.store.traits.list_traits(umo, persona_id=persona_id, member_id=sender_id, include_group=True)
         if address is ...:
             address = current(self.store, umo, persona_id, sender_id, cfg, getattr(self.impression_service, "handle", None))
         if not traits and not address:

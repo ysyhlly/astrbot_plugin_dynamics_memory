@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from itertools import islice
 from typing import Any
 
 from ..defaults import IMPRESSION_TRAIT_KEY
-from ..store import UnifiedMemoryStore
+from ..store import UnifiedMemoryStore, trait_sources
 from ..store.feedback_candidates import visible_cases
 from .feedback_utils import is_timing_miss
 
@@ -46,10 +47,11 @@ def compute_speaker_familiarity(
     rel_hits = int((rel or {}).get("total_hits") or 0)
 
     imp_row = store.fetchone(
-        """
-        SELECT id FROM learning_traits
+        f"""
+        SELECT * FROM learning_traits
         WHERE umo = ? AND member_id = ? AND category = 'impression' AND status = 'active'
           AND (? = '' OR persona_id = '' OR persona_id = ?)
+          AND {trait_sources.VISIBLE}
         ORDER BY CASE WHEN trait_key = ? THEN 0 ELSE 1 END, updated_at DESC
         LIMIT 1
         """,
@@ -58,8 +60,7 @@ def compute_speaker_familiarity(
     has_imp = imp_row is not None
     imp_summary = ""
     if imp_row is not None:
-        trait = store.get_trait(imp_row["id"])
-        val = trait.value if trait else {}
+        val = store.traits._row_to_trait(imp_row).value
         if isinstance(val, dict):
             imp_summary = str(val.get("summary") or "").strip()[:120]
 
@@ -170,3 +171,29 @@ class DecisionContextService:
                 blocks["timing_miss_count"] = int(signals["timing_miss_count"])
                 blocks["familiarity"] = dict(signals["familiarity"])
         return dec_input
+
+
+async def timed_signals(service, umo, user_id, persona):
+    """Distinguish thread-pool waits from database work on deadline cancellation."""
+    start = time.monotonic()
+    entered = None
+
+    def query():
+        nonlocal entered
+        entered = time.monotonic()
+        return service.build_signals(umo, user_id=user_id, persona_id=persona)
+
+    outcome = "ok"
+    try:
+        return await service.store.arun(query)
+    except (asyncio.CancelledError, Exception) as exc:
+        outcome = type(exc).__name__
+        raise
+    finally:
+        now = time.monotonic()
+        if outcome != "ok" or now - start >= 0.25:
+            logger.warning(
+                "Memory decision timing outcome=%s phase=%s queue_ms=%.1f query_ms=%.1f",
+                outcome, "query" if entered else "queue", ((entered or now) - start) * 1000,
+                (now - (entered or now)) * 1000,
+            )

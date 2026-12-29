@@ -20,7 +20,7 @@ from .feedback_verdict import effective_signal
 SUPPORTED_EXPORT_FORMATS: frozenset[str] = frozenset({"dpo", "kto", "sft", "rl_trajectory", "decision_timing"})
 
 _URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"'\]\)]+", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", re.ASCII)
 _PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _QQ_ID_RE = re.compile(r"(?<!\d)\d{6,12}(?!\d)")
 
@@ -105,6 +105,15 @@ class _Anonymizer:
             val = self._literal_re.sub(lambda m: self._literal_map[m.group(0)], val)
         return _QQ_ID_RE.sub("[ID]", val)
 
+    def scrub_fields(self, value):
+        if not self.enabled:
+            return value
+        if isinstance(value, dict):
+            return {key: self.scrub_fields(v) for key, v in value.items()}
+        if isinstance(value, list):
+            return [self.scrub_fields(v) for v in value]
+        return self.text(value) if isinstance(value, str) else value
+
     def reaction_window(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for entry in rows:
@@ -118,9 +127,7 @@ class _Anonymizer:
                     item["user_id"] = self.sender_id(str(item["user_id"]))
                 if item.get("sender_name"):
                     item["sender_name"] = self.sender_name(str(item["sender_name"]))
-                if item.get("text"):
-                    item["text"] = self.text(str(item["text"]))
-            out.append(item)
+            out.append(self.scrub_fields(item))
         return out
 
 
@@ -138,7 +145,7 @@ def _sanitize_reactions(reactions: list[dict[str, Any]], anon: _Anonymizer) -> l
                 item["user_id"] = anon.user_id(str(item["user_id"]))
             if item.get("reactor_name"):
                 item["reactor_name"] = anon.user_name(str(item["reactor_name"]))
-        out.append(item)
+        out.append(anon.scrub_fields(item))
     return out
 
 
@@ -292,8 +299,6 @@ class FeedbackExportService:
         for rec in records:
             level = grade(rec)
             partition = "validation" if hashlib.sha256(rec.umo.encode()).digest()[0] < 26 else "train"
-            if split not in ("all", partition):
-                continue
             if reviewed_only and level not in ("S", "A"):
                 skipped["needs_review"] = skipped.get("needs_review", 0) + 1
                 continue
@@ -310,8 +315,8 @@ class FeedbackExportService:
             meta = {
                 "grade": level, "reply_source": "postprocessed" if rec.draft_text and rec.draft_text != rec.reply_text else "sent",
                 "feedback_id": rec.id, "session": anon.umo(rec.umo), "group_id": anon.group_id(rec.group_id),
-                "persona_id": rec.persona_id, "is_private": rec.is_private, "provider_id": rec.provider_id,
-                "model_name": rec.model_name, "verdict": eff_verdict, "signal_type": effective_signal(rec),
+                "persona_id": anon.text(rec.persona_id), "is_private": rec.is_private, "provider_id": anon.text(rec.provider_id),
+                "model_name": anon.text(rec.model_name), "verdict": eff_verdict, "signal_type": effective_signal(rec),
                 "is_cold_room": rec.is_cold_room, "is_timing_miss": timing_miss, "feedback_layer": feedback_layer,
                 "confidence": float(rec.confidence), "reward": float(rec.reward),
                 "human_verified": rec.human_verified, "has_emoji_reaction": bool(rec.emoji_reactions),
@@ -338,6 +343,9 @@ class FeedbackExportService:
                         skipped["duplicate"] = skipped.get("duplicate", 0) + 1
                         continue
                     seen.add(dedup_key)
+                # Choose the same first occurrence on every export, even across different sessions.
+                if split not in ("all", partition):
+                    continue
                 sample.get("meta", sample).update(split=partition, grade=level)
                 yield fmt, sample
 
@@ -352,19 +360,19 @@ class FeedbackExportService:
                 return None, "", "not_timing_miss"
             return {
                 "feedback_id": rec.id, "session": anon.umo(rec.umo), "group_id": anon.group_id(rec.group_id),
-                "persona_id": rec.persona_id, "is_private": rec.is_private, "vibe_mode": rec.vibe_mode,
+                "persona_id": anon.text(rec.persona_id), "is_private": rec.is_private, "vibe_mode": anon.text(rec.vibe_mode),
                 "is_direct": rec.is_direct, "is_ongoing": rec.is_ongoing,
                 "trigger_text": anon.text(rec.trigger_text), "reply_text": reply_clean,
                 "prompt_messages": prompt_messages, "reaction_window": anon.reaction_window(rec.reaction_window),
                 "verdict": eff_verdict, "signal_type": effective_signal(rec), "is_cold_room": rec.is_cold_room,
-                "is_timing_miss": True, "feedback_layer": feedback_layer, "tags": list(rec.tags),
+                "is_timing_miss": True, "feedback_layer": feedback_layer, "tags": [anon.text(t) for t in rec.tags],
                 "diagnosis": anon.text(rec.diagnosis), "confidence": float(rec.confidence),
                 "reward": float(rec.reward), "replied_at": float(rec.replied_at),
             }, reply_clean, ""
         if fmt == "rl_trajectory":
             return {
-                "feedback_id": rec.id, "session": anon.umo(rec.umo), "persona_id": rec.persona_id,
-                "is_private": rec.is_private, "provider_id": rec.provider_id, "model_name": rec.model_name,
+                "feedback_id": rec.id, "session": anon.umo(rec.umo), "persona_id": anon.text(rec.persona_id),
+                "is_private": rec.is_private, "provider_id": anon.text(rec.provider_id), "model_name": anon.text(rec.model_name),
                 "persona_prompt": anon.text(persona_prompt), "system_prompt": anon.text(system_prompt),
                 "prompt_messages": prompt_messages, "user_prompt": anon.text(rec.user_prompt),
                 "completion": reply_clean, "draft_text": anon.text(rec.draft_text),
@@ -374,7 +382,7 @@ class FeedbackExportService:
                 "verdict": eff_verdict, "signal_type": effective_signal(rec), "is_cold_room": rec.is_cold_room,
                 "is_timing_miss": timing_miss, "feedback_layer": feedback_layer,
                 "confidence": float(rec.confidence), "reward": float(rec.reward),
-                "reward_breakdown": {k:v for k,v in rec.reward_breakdown.items() if k!="review"}, "diagnosis": anon.text(rec.diagnosis),
+                "reward_breakdown": anon.scrub_fields({k: v for k, v in rec.reward_breakdown.items() if k != "review"}), "diagnosis": anon.text(rec.diagnosis),
                 "suggested_rewrite": anon.text(rec.suggested_rewrite), "human_verdict": rec.human_verdict,
                 "human_rewrite": anon.text(rec.human_rewrite), "human_verified": rec.human_verified,
                 "injected_case_ids": list(rec.injected_case_ids), "injected_lesson_ids": list(rec.injected_lesson_ids),

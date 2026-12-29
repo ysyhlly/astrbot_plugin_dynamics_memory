@@ -326,7 +326,7 @@ def register_feedback_api(
 
     async def review_queue(params=None, **kwargs):
         q = extract_args(params, **kwargs)
-        return await store.arun(lambda: queue(store, str(q.get("umo") or "")))
+        return await store.arun(lambda: queue(store, str(q.get("umo") or ""), q.get("cursor")))
 
     async def review_replay(body=None, **kwargs):
         q = extract_args(body=body, **kwargs)

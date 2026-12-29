@@ -7,6 +7,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from ..models import LearningTrait
+from . import learning_pages, trait_sources
 
 if TYPE_CHECKING:
     from .memory_store import UnifiedMemoryStore
@@ -49,6 +50,13 @@ class TraitStore:
         with self.store.transaction() as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
+            value = trait_sources.public_value(dict(trait.value))
+            if trait.evidence_ids:
+                value[trait_sources.SOURCE_KEY] = trait_sources.check_sources(
+                    self.store, trait.umo, trait.persona_id, trait.member_id, trait.evidence_ids, category=trait.category,
+                )
+                trait.evidence_ids = list(dict.fromkeys(trait.evidence_ids))
+            stored_value = self.store.dumps_json(value)
             existing = conn.execute(
                 """
                 SELECT * FROM learning_traits
@@ -70,7 +78,7 @@ class TraitStore:
                     WHERE id = ?
                     """,
                     (
-                        self.store.dumps_json(trait.value),
+                        stored_value,
                         self.store.dumps_json([int(i) for i in trait.evidence_ids]),
                         new_rev,
                         now,
@@ -92,7 +100,7 @@ class TraitStore:
                         trait.member_id,
                         trait.category,
                         trait.trait_key,
-                        self.store.dumps_json(trait.value),
+                        stored_value,
                         self.store.dumps_json([int(i) for i in trait.evidence_ids]),
                         now,
                     ),
@@ -107,7 +115,7 @@ class TraitStore:
                 (
                     trait.id,
                     trait.revision,
-                    self.store.dumps_json(trait.value),
+                    stored_value,
                     self.store.dumps_json([int(i) for i in trait.evidence_ids]),
                     reason,
                     actor,
@@ -128,6 +136,7 @@ class TraitStore:
         member_id: str = "",
         category: str = "",
         status: str = "active",
+        include_group: bool = False,
     ) -> list[LearningTrait]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -138,7 +147,7 @@ class TraitStore:
             clauses.append("(persona_id = '' OR persona_id = ?)")
             params.append(persona_id)
         if member_id:
-            clauses.append("member_id = ?")
+            clauses.append("member_id IN ('', ?)" if include_group else "member_id = ?")
             params.append(member_id)
         if category:
             clauses.append("category = ?")
@@ -146,6 +155,8 @@ class TraitStore:
         if status and str(status).strip().lower() != "all":
             clauses.append("status = ?")
             params.append(str(status).strip())
+            if str(status).strip() == "active":
+                clauses.append(trait_sources.VISIBLE)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self.store.fetchall(f"SELECT * FROM learning_traits {where} ORDER BY updated_at DESC, id DESC", params)
         cache = {}
@@ -234,12 +245,18 @@ class TraitStore:
             if row is None:
                 return None
             cur = self._row_to_trait(dict(row), raw=True)
-            new_val = cur.value if value is None else value
+            stored_value = row["value_json"]
+            if value is not None:
+                prior = self.store.loads_json(stored_value, {})
+                new_val = trait_sources.public_value(dict(value))
+                if trait_sources.SOURCE_KEY in prior:
+                    new_val[trait_sources.SOURCE_KEY] = prior[trait_sources.SOURCE_KEY]
+                stored_value = self.store.dumps_json(new_val)
             new_status = cur.status if status is None else status
             new_rev = cur.revision + 1 if value is not None else cur.revision
             conn.execute(
                 "UPDATE learning_traits SET value_json = ?, revision = ?, status = ?, updated_at = ? WHERE id = ?",
-                (self.store.dumps_json(new_val), new_rev, new_status, now, cur.id),
+                (stored_value, new_rev, new_status, now, cur.id),
             )
             if value is not None:
                 conn.execute(
@@ -251,7 +268,7 @@ class TraitStore:
                     (
                         cur.id,
                         new_rev,
-                        self.store.dumps_json(new_val),
+                        stored_value,
                         self.store.dumps_json(cur.evidence_ids),
                         reason,
                         actor,
@@ -279,7 +296,7 @@ class TraitStore:
         out: list[dict[str, Any]] = []
         prev_val: dict[str, Any] = {}
         for r in rows:
-            val = self.store.loads_json(r["value_json"], {})
+            val = trait_sources.public_value(self.store.loads_json(r["value_json"], {}))
             cur_val = val if isinstance(val, dict) else {"value": val}
             diff: dict[str, dict[str, Any]] = {}
             for k in sorted(set(prev_val) | set(cur_val)):
@@ -333,21 +350,16 @@ class TraitStore:
         if status and str(status).strip().lower() != "all":
             clauses.append("status = ?")
             params.append(str(status).strip())
+            if str(status).strip() == "active":
+                clauses.append(trait_sources.VISIBLE)
         if query:
             clauses.append("(trait_key LIKE ? OR value_json LIKE ? OR member_id LIKE ?)")
             like = f"%{query}%"
             params.extend([like, like, like])
-        page = self.store.paginate(
-            "learning_traits",
-            where=" AND ".join(clauses),
-            params=params,
-            order_by="updated_at DESC, id DESC",
-            limit=lim,
-            offset=off,
-        )
+        rows = learning_pages.trait_rows(self.store, umo, clauses, params, lim, off)
         cache = {}
-        page["items"] = [self._row_to_trait(r, cache=cache).to_dict() for r in page["items"]]
-        return page
+        items = [self._row_to_trait(r, cache=cache).to_dict() for r in rows if r["id"] is not None]
+        return {"items": items, "total": rows[0]["total"], "limit": lim, "offset": off}
 
     def list_member_profiles(
         self, umo: str = "", *, limit: int = 50, offset: int = 0, include_traits: bool = True
@@ -355,68 +367,22 @@ class TraitStore:
         """Paginated member profiles with traits, relations, and privacy flags (fast on large DBs)."""
         lim = max(1, min(int(limit), 200))
         off = max(0, int(offset))
-        ev_where = "umo = ? AND role = 'user'" if umo else "role = 'user'"
-        tr_where = "umo = ? AND status = 'active' AND member_id != ''" if umo else "status = 'active' AND member_id != ''"
-        base_params: tuple[Any, ...] = (umo, umo) if umo else ()
-
-        cte = f"""
-            WITH member_keys AS (
-                SELECT umo, sender_id AS member_id, MAX(sender_name) AS member_name,
-                       COUNT(*) AS evidence_count, MAX(timestamp) AS last_seen, 0 AS trait_count
-                FROM evidence WHERE {ev_where} GROUP BY umo, sender_id
-                UNION ALL
-                SELECT umo, member_id, '' AS member_name,
-                       0 AS evidence_count, MAX(updated_at) AS last_seen, COUNT(*) AS trait_count
-                FROM learning_traits WHERE {tr_where} GROUP BY umo, member_id
-            ),
-            agg AS (
-                SELECT umo, member_id,
-                       MAX(CASE WHEN member_name != '' THEN member_name ELSE NULL END) AS member_name,
-                       SUM(evidence_count) AS evidence_count,
-                       MAX(last_seen) AS last_seen,
-                       SUM(trait_count) AS trait_count
-                FROM member_keys GROUP BY umo, member_id
-            )
-        """
-        total_row = self.store.fetchone(f"{cte} SELECT COUNT(*) AS cnt FROM agg", base_params)
-        total = int(total_row["cnt"]) if total_row else 0
-        page_rows = self.store.fetchall(
-            f"{cte} SELECT * FROM agg ORDER BY trait_count DESC, evidence_count DESC, member_id ASC LIMIT ? OFFSET ?",
-            (*base_params, lim, off),
-        )
-        if not page_rows:
-            return {"items": [], "total": total, "limit": lim, "offset": off}
-
-        mids = list(dict.fromkeys(str(r["member_id"]) for r in page_rows))
-        ph = ",".join("?" for _ in mids)
-        hide_sql = (
-            f"SELECT umo, target_id FROM privacy_hides WHERE target_type = 'member' AND target_id IN ({ph})"
-            + (" AND umo = ?" if umo else "")
-        )
-        hide_params = (*mids, umo) if umo else tuple(mids)
-        hides = {(str(r["umo"]), str(r["target_id"])) for r in self.store.fetchall(hide_sql, hide_params)}
-
-        cat_clause = "" if include_traits else " AND category IN ('relationship', 'preference', 'typing_habit', 'impression')"
-        tr_sql = (
-            f"SELECT * FROM learning_traits WHERE status = 'active'{cat_clause} AND member_id IN ({ph})"
-            + (" AND umo = ?" if umo else "")
-            + " ORDER BY updated_at DESC, id DESC"
-        )
+        rows = learning_pages.member_rows(self.store, umo, lim, off, include_traits)
         cache = {}
-        tr_rows = [self._row_to_trait(r, cache=cache) for r in self.store.fetchall(tr_sql, hide_params)]
-
         profiles: dict[tuple[str, str], dict[str, Any]] = {}
-        ordered_keys: list[tuple[str, str]] = []
-        for r in page_rows:
-            key = (str(r["umo"]), str(r["member_id"]))
-            ordered_keys.append(key)
+        for r in rows:
+            if r["member"] is None:
+                continue
+            key = (str(r["room"]), str(r["member"]))
+            if key in profiles:
+                continue
             prof: dict[str, Any] = {
                 "umo": key[0],
                 "member_id": key[1],
                 "member_name": str(r["member_name"] or key[1]),
                 "evidence_count": int(r["evidence_count"] or 0),
                 "last_seen": float(r["last_seen"] or 0.0),
-                "hidden": key in hides,
+                "hidden": bool(r["hidden"]),
                 "trait_count": int(r["trait_count"] or 0),
                 "relations": [],
                 "preferences": [],
@@ -426,20 +392,19 @@ class TraitStore:
             if include_traits:
                 prof["traits"] = []
             profiles[key] = prof
-        cat_cap = 0 if include_traits else 6
-        for t in tr_rows:
-            key = (t.umo, t.member_id)
-            prof = profiles.get(key)
-            if prof is None:
+        for r in rows:
+            if r["id"] is None:
                 continue
+            t = self._row_to_trait(r, cache=cache)
+            prof = profiles[(t.umo, t.member_id)]
             td = t.to_dict()
             if include_traits:
                 prof["traits"].append(td)
-            if t.category == "relationship" and (not cat_cap or len(prof["relations"]) < cat_cap):
+            if t.category == "relationship":
                 prof["relations"].append(td)
-            elif t.category == "preference" and (not cat_cap or len(prof["preferences"]) < cat_cap):
+            elif t.category == "preference":
                 prof["preferences"].append(td)
-            elif t.category == "typing_habit" and (not cat_cap or len(prof["typing_habits"]) < cat_cap):
+            elif t.category == "typing_habit":
                 prof["typing_habits"].append(td)
             elif t.category == "impression" and prof["impression"] is None:
                 val = t.value if isinstance(t.value, dict) else {}
@@ -452,7 +417,7 @@ class TraitStore:
                     "updated_at": float(val.get("updated_at") or t.updated_at or 0.0),
                 }
 
-        return {"items": [profiles[k] for k in ordered_keys], "total": total, "limit": lim, "offset": off}
+        return {"items": list(profiles.values()), "total": rows[0]["total"], "limit": lim, "offset": off}
 
     def _row_to_trait(self, row: dict[str, Any], *, raw=False, cache=None) -> LearningTrait:
         trait = LearningTrait(
@@ -462,7 +427,7 @@ class TraitStore:
             member_id=str(row["member_id"]),
             category=str(row["category"]),
             trait_key=str(row["trait_key"]),
-            value=self.store.loads_json(row["value_json"], {}),
+            value=trait_sources.public_value(self.store.loads_json(row["value_json"], {})),
             evidence_ids=[int(i) for i in self.store.loads_json(row["evidence_ids_json"], [])],
             revision=int(row["revision"]),
             status=str(row["status"]),

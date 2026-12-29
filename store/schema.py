@@ -523,6 +523,10 @@ def apply_memory_extensions(conn: sqlite3.Connection) -> None:
 
     install(conn)
     privacy_state.install(conn)
+    # Record the legacy boundary once. A missing digest on a new event is not a legacy source.
+    conn.execute("""INSERT OR IGNORE INTO _sdk_schema_meta(key,value)
+        SELECT 'legacy_chronicle_max_id',coalesce(min(id)-1,(SELECT max(id) FROM chronicle_events),0)
+        FROM chronicle_events WHERE source_digest IS NOT NULL""")
 
     conn.create_function("memory_fold", 1, lambda text: str(text or "").strip().casefold(), deterministic=True)
     feedback_revisions.install(conn)
@@ -554,6 +558,8 @@ def apply_memory_extensions(conn: sqlite3.Connection) -> None:
     """)
     install_cue_sources(conn)
     source_checks.install(conn)
+    conn.execute("""CREATE TABLE IF NOT EXISTS memory_delivery_keys(
+        umo TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY(umo, receipt)) WITHOUT ROWID""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_review_persona_page "
                  "ON review_queue(domain, persona_id, status, created_at DESC, id DESC)")
     # Existing tables have UNIQUE(umo, member_id, cue_key). Use a distinct physical

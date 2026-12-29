@@ -347,7 +347,8 @@ def resolve_mentioned_members(
     if not clean_q or not clean_umos:
         return []
     rows = matched_members(
-        directory(store, clean_umos, persona_id), clean_q, {str(x).strip() for x in exclude_member_ids},
+        directory(store, clean_umos, persona_id, mention_text=clean_q), clean_q,
+        {str(x).strip() for x in exclude_member_ids},
         lambda a: _is_valid_identity(a) and a.casefold() not in _FOCUS_STOP_TERMS, max_members,
     )
     return [{k: row[k] for k in ("member_id", "member_name", "aliases")} for row in rows]

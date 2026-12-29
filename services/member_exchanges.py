@@ -6,6 +6,8 @@ from typing import Any
 
 from chat_dynamics.sdk.growth import group_id, group_scope
 
+from ..store.chronicle_sources import revoked
+
 
 def member_turns(store: Any, umo: str, uid: str, persona: str, names: set[str]) -> list[dict]:
     # Legacy records without any group or persona attribution can only supply
@@ -18,17 +20,20 @@ def member_turns(store: Any, umo: str, uid: str, persona: str, names: set[str]) 
         f"SELECT id,message_id,text,timestamp,metadata_json,persona_id FROM evidence WHERE {scope} "
         "AND sender_id=? AND role='user' ORDER BY timestamp DESC,id DESC LIMIT 120", (*args, uid))
     answers = store.fetchall(
-        "SELECT text,timestamp,persona_id,json_extract(metadata_json,'$.trigger_msg_id') AS ref,"
+        "SELECT id,text,timestamp,persona_id,metadata_json,json_extract(metadata_json,'$.trigger_msg_id') AS ref,"
         f"json_extract(metadata_json,'$.trigger_sender_id') AS target FROM evidence WHERE {scope} "
         "AND role='assistant' AND json_valid(metadata_json) ORDER BY timestamp DESC,id DESC LIMIT 200", args)
     by_ref = {}
     for answer in answers:
         if answer["ref"] and str(answer["target"] or "") == uid:
+            meta = store.loads_json(answer["metadata_json"], {})
+            if revoked(meta) or meta.get("social_learning_disabled") or (gid and meta.get("is_private")):
+                continue
             by_ref[(answer["persona_id"], str(answer["ref"]))] = answer
     result = []
     for row in turns:
         meta = store.loads_json(row.pop("metadata_json"), {})
-        if (not isinstance(meta, dict) or meta.get("social_learning_disabled")
+        if (revoked(meta) or meta.get("social_learning_disabled")
                 or (gid and (meta.get("is_private") or meta.get("scope_kind") == "private"))):
             continue
         answer = by_ref.get((row["persona_id"], row["message_id"]))
@@ -50,6 +55,7 @@ def member_turns(store: Any, umo: str, uid: str, persona: str, names: set[str]) 
         peer_directed = bool(peers or (isinstance(target, dict) and target.get("kind") == "other"))
         if peer_directed:
             row["answer"] = ""
+        row["answer_id"] = answer["id"] if row["answer"] else None
         row["to_peer"] = peer_directed
         row["interaction"] = not peer_directed and bool(row["answer"] or addressed)
         result.append(row)

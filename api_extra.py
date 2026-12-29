@@ -201,14 +201,19 @@ def register_learning_chronicle_api(
         include_traits = as_bool(q.get("include_traits"), False)
 
         def _query() -> dict[str, Any]:
-            page = store.traits.list_member_profiles(umo, limit=lim, offset=off, include_traits=include_traits)
-            for p in page["items"]:
-                grade = chronicle.evaluate_member_tier(p["umo"], p["member_id"])
-                p["biography_tier"] = grade["tier"]
-                p["points"] = grade["points"]
-                p["event_count"] = grade["event_count"]
-                p.setdefault("trait_count", len(p.get("traits") or []))
-            return page
+            # A hide during grading must invalidate the earlier trait projection too.
+            def revision() -> int:
+                if umo:
+                    return store.get_privacy_revision(umo)
+                return store.fetchone("SELECT COALESCE(SUM(revision), 0) AS rev FROM privacy_meta")["rev"]
+
+            for _ in range(2):
+                before = revision()
+                page = store.traits.list_member_profiles(umo, limit=lim, offset=off, include_traits=include_traits)
+                chronicle.grade_member_page(page["items"])
+                if before == revision():
+                    return page
+            raise ValueError("成员来源已变更，请刷新后重试。")
 
         return await store.arun(_query)
 

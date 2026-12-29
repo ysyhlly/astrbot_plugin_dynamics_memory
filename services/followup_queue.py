@@ -19,9 +19,11 @@ from ..defaults import DEFAULT_CONFIG
 from ..models import EvidenceTurn, MemoryRecord
 from ..store import UnifiedMemoryStore
 from ..store.cue_sources import VISIBLE_CUE, cue_origin
+from . import continuation
 from .command_helpers import normalize_persona_id
-from .cue_context import inspect_cue
+from .cue_context import dated_source, inspect_cue, progress_report, reactive_match, referenced, render_cue
 from .decision_context import compute_speaker_familiarity
+from .preference_access import get_preferences
 from .speaker_recall import is_group_umo
 from .speaker_recall import is_private_umo as private_scope
 
@@ -74,8 +76,9 @@ def _build_cue_key(category: str, summary: str) -> str:
 class FollowupQueueService:
     """Manages `followup_cues` capture, reactive group injection, and ultra-low-frequency private proactive outreach."""
 
-    def __init__(self, store: UnifiedMemoryStore, config: dict[str, Any] | None = None, *, allowed=None) -> None:
+    def __init__(self, store: UnifiedMemoryStore, config: dict[str, Any] | None = None, *, allowed=None, hub=None) -> None:
         self.store = store
+        self._hub = hub
         self._allowed = allowed
         if config is not None:
             for k, v in DEFAULT_CONFIG.items():
@@ -94,6 +97,8 @@ class FollowupQueueService:
 
     def _is_hidden(self, umo: str, member_id: str) -> bool:
         if self._allowed and not self._allowed(umo, sender_id=member_id):
+            return True
+        if self._hub and not get_preferences(umo, member_id, hub=self._hub)["remember"]:
             return True
         return self.store.fetchone(
             "SELECT 1 FROM privacy_hides WHERE umo = ? AND target_type = 'member' AND target_id = ?",
@@ -155,10 +160,11 @@ class FollowupQueueService:
                 sources = self.store.get_evidence_by_ids(umo, ev_ids)
                 if len(sources) != len(ev_ids) or any(e.persona_id not in ("", persona_id) for e in sources):
                     return 0
-                times = [e.timestamp for e in sources if e.sender_id == mid and e.role == "user"]
-                if not times:
+                owner = [e for e in sources if e.sender_id == mid and e.role == "user"]
+                statement = dated_source(owner, clean_sum)
+                if not statement:
                     return 0
-                anchor = min(ref_now, max(times))
+                anchor = min(ref_now, statement.timestamp)
             origin = cue_origin(self.store, umo, persona_id, ev_ids, source_memory_id, clean_sum, anchor, eff_ttl)
             if not origin:
                 return 0
@@ -235,6 +241,8 @@ class FollowupQueueService:
         for mem in memories:
             if mem.umo != umo or (persona_id and mem.persona_id and persona_id != mem.persona_id):
                 continue
+            if continuation.link_extraction(self.store, mem, turn_map, persona_id):
+                continue
             cat = _match_cue_category(mem.content, atom_type=mem.atom_type)
             if not cat:
                 continue
@@ -275,32 +283,33 @@ class FollowupQueueService:
         now: float | None = None,
     ) -> int:
         """Optionally capture at most 1 fresh time-bound cue during impression refresh."""
-        if self.config.get("followup_queue_enabled", True) is False or not umo or not member_id:
-            return 0
-        sources = self.store.get_evidence_by_ids(umo, materials.get("evidence_ids") or [])
-        for raw in (*(materials.get("utterances") or ())[:4], *(materials.get("memories") or ())[:4]):
-            txt = str(raw or "").strip()
-            cat = _match_cue_category(txt)
-            if cat and _TIME_BOUND_RE.search(txt):
-                source = next((e for e in reversed(sources) if e.sender_id == member_id and e.role == "user"
-                               and e.persona_id in ("", persona_id) and txt in e.text), None)
-                if source is None:
-                    continue
-                cid = self.enqueue_cue(
-                    umo=umo,
-                    member_id=member_id,
-                    member_name=member_name,
-                    summary=txt,
-                    source_evidence_ids=[source.id],
-                    category=cat,
-                    persona_id=persona_id,
-                    now=now,
-                )
-                if cid > 0:
-                    return 1
-        return 0
+        from .impression_cues import capture
+
+        return capture(self, umo, member_id, member_name, materials, persona_id, time.time() if now is None else now)
 
     # ---- Group Chat (and Private Chat) Reactive Injection -----------------
+
+    def context_offer(self, ctx, persona_id: str, *, minimal: bool = False):
+        """Apply recipient and scope checks to all reply tiers before consulting the queue."""
+        from chat_dynamics.sdk.growth import group_scope
+
+        from .runtime_helpers import message_body
+
+        extra = ctx.extra
+        if (not ctx.sender_id or self.config.get("followup_queue_enabled") is False
+                or (ctx.group_id and (not group_scope(ctx.umo, ctx.group_id)
+                                      or not continuation.addressed(extra, required=False)))
+                or (not ctx.group_id and (minimal or not private_scope(ctx.umo)))
+                or any(extra.get(k) for k in ("peek_mode", "multi_speaker_ambient", "no_learning", "at_all",
+                                               "image_attachments", "reply_image_attachments", "forwarded"))
+                or (extra.get("decision") or {}).get("action") in {"close", "ignore"}):
+            return "", 0
+        directed = bool(ctx.group_id and continuation.addressed(extra, required=True))
+        query = message_body(ctx.trigger_text, extra.get("mentioned_ids"))
+        if minimal and not (progress_report(query) or directed and continuation.resume(query)):
+            return "", 0
+        return self.build_reactive_followup_block(ctx.umo, ctx.sender_id, persona_id=persona_id,
+                                                  query=query, minimal=minimal, directed=directed)
 
     def build_reactive_followup_block(
         self,
@@ -310,6 +319,8 @@ class FollowupQueueService:
         persona_id: str = "",
         now: float | None = None,
         query: str | None = None,
+        minimal: bool = False,
+        directed: bool = False,
     ) -> tuple[str, int]:
         """Purely reactive: ONLY when cue owner speaks within 12-72h and bot is replying, return at most 1 cue."""
         if self.config.get("followup_queue_enabled", True) is False or not umo or not member_id:
@@ -331,22 +342,33 @@ class FollowupQueueService:
             """,
             (umo, str(member_id), int(private_scope(umo)), ref_now, ref_now, persona_id),
         )
+        selected = None
         for row in rows:
             summary = str(row["summary"] or "").strip()
-            if query is not None and not matches_topic(summary, query):
+            passive = row["category"] == continuation.CATEGORY
+            if passive:
+                if not (directed and query and self.config.get("learning_enabled") is not False):
+                    continue
+            elif query is not None and not reactive_match(summary, query, minimal=minimal):
                 continue
             facts = inspect_cue(self.store, row, ref_now, proactive=False, persona_id=persona_id)
             if not facts:
                 continue
-            date = datetime.fromtimestamp(facts["source_at"]).strftime("%m月%d日")
-            hint = "只按过去的事理解。" if facts["phase"] == "past" else ""
-            block = (f"可选轻量回访线索（{date}对方提过，{hint}只在贴合时接话，不假定自己参与、事情未完或时间没变）"
-                     f"：{summary}")
-            return block, int(row["id"])
-        return "", 0
+            if passive and not continuation.applies(row, persona_id, query, ref_now, facts):
+                continue
+            if selected:
+                # Do not guess which of two pending events the member just finished.
+                return "", 0
+            progress = bool(query and reactive_match(summary, query, minimal=True))
+            block = render_cue(facts, summary, ref_now, progress=progress, passive=passive)
+            selected = block, int(row["id"])
+            if query is None:
+                break
+        return selected or ("", 0)
 
     def mark_consumed(self, cue_id: int, *, now: float | None = None, umo: str = "",
-                      member_id: str = "", persona_id: str = "", reply_text: str | None = None) -> bool:
+                      member_id: str = "", persona_id: str = "", reply_text: str | None = None,
+                      trigger_text: str = "") -> bool:
         """Mark an injected follow-up cue as consumed after the bot reply is sent."""
         cid = int(cue_id or 0)
         if cid <= 0 or cid >= 2**63 or self.config.get("followup_queue_enabled") is False:
@@ -366,9 +388,16 @@ class FollowupQueueService:
                         or bool(row["is_private"]) != private_scope(umo)
                         or (member_id and row["member_id"] != member_id)):
                 return False
-            if not inspect_cue(self.store, row, ref_now, proactive=False, persona_id=persona_id):
+            facts = inspect_cue(self.store, row, ref_now, proactive=False, persona_id=persona_id)
+            if not facts:
                 return False
-            if reply_text is not None and not matches_topic(str(row["summary"]), reply_text):
+            trigger = trigger_text if umo and member_id else ""
+            if row["category"] == continuation.CATEGORY and (
+                    self.config.get("learning_enabled") is False or not reply_text
+                    or not continuation.applies(row, persona_id, trigger, ref_now, facts)):
+                return False
+            if reply_text is not None and not referenced(str(row["summary"]), reply_text, trigger,
+                                                         passive=row["category"] == continuation.CATEGORY):
                 conn.execute("UPDATE followup_cues SET injected_at=?, updated_at=? WHERE id=? AND status='pending'",
                              (ref_now, ref_now, cid))
                 return False

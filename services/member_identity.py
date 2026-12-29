@@ -5,6 +5,7 @@ import json
 import re
 from collections import defaultdict
 
+from ..store import trait_sources
 from .identity_preview import preview_rows
 from .text_utils import jargon_matches
 
@@ -32,7 +33,26 @@ def usable_name(name):
             and not re.search(r"[\r\n]|回应了你的消息|(?:^|[\s(])(?:teased|pensamiento)\b", name, re.I))
 
 
-def directory(store, rooms, persona="", *, include_evidence=False, nickname_sources=None, preview_name=""):
+def _possible_mention(store, where, params, scope, args, query, owners):
+    """Fast negative check only. A hit must still pass full source and ambiguity validation."""
+    text = query.casefold()
+    if any(name in text for name in owners):
+        return True
+    if store.fetchone(f"SELECT 1 FROM chronicle_culture WHERE {where} AND kind='nickname' AND status='approved' LIMIT 1",
+                      params):
+        return True
+    return bool(store.fetchone(
+        f"""SELECT 1 FROM learning_traits WHERE {where} AND category='impression' AND status='active'{scope}
+            AND CASE WHEN json_valid(value_json) THEN (
+                (length(memory_fold(json_extract(value_json,'$.member_name'))) > 1 AND
+                 instr(?, memory_fold(json_extract(value_json,'$.member_name'))) > 0)
+                OR EXISTS (SELECT 1 FROM json_each(value_json,'$.aliases')
+                           WHERE type='text' AND instr(?,memory_fold(value))>0)
+            ) ELSE 0 END LIMIT 1""", (*args, text, text),
+    ))
+
+
+def directory(store, rooms, persona="", *, include_evidence=False, nickname_sources=None, preview_name="", mention_text=""):
     """Build a scoped name index. Only a reviewed nickname with one known owner can extend it."""
     where, params = store._umo_clause(rooms)
     if not params:
@@ -82,9 +102,11 @@ def directory(store, rooms, persona="", *, include_evidence=False, nickname_sour
             f"AND hidden=0 AND role='user' AND sender_name!=''{scope} GROUP BY umo,sender_id ORDER BY cnt DESC", args
         ):
             register(row["umo"], str(row["sender_id"]), str(row["sender_name"] or "").strip(), row["cnt"])
+    if mention_text and not _possible_mention(store, where, params, scope, args, mention_text, owners):
+        return {}
     for row in subset[2] if subset else store.fetchall(
         f"SELECT id,revision,umo,member_id,value_json,status FROM learning_traits WHERE {where} AND category='impression' "
-        f"AND status IN ('active','hidden'){scope} ORDER BY updated_at DESC", args
+        f"AND (status='hidden' OR (status='active' AND {trait_sources.VISIBLE})){scope} ORDER BY updated_at DESC", args
     ):
         try:
             card = json.loads(row["value_json"])
@@ -213,6 +235,17 @@ def project_nicknames(store, trait, cache):
         return
     scope = (trait.umo, trait.persona_id)
     if scope not in cache:
+        if not sources:
+            # Many rooms have no reviewed nicknames. Do not rebuild a whole roster to
+            # project an empty set, and recheck the next time a new projection starts.
+            key = (trait.umo, "has_approved_nicknames", None)
+            if key not in cache:
+                cache[key] = bool(store.fetchone(
+                    "SELECT 1 FROM chronicle_culture WHERE umo=? AND kind='nickname' AND status='approved' LIMIT 1",
+                    (trait.umo,),
+                ))
+            if not cache[key]:
+                return
         live = {}
         members = directory(store, [trait.umo], trait.persona_id, include_evidence=True, nickname_sources=live)
         cache[scope] = (members, live)

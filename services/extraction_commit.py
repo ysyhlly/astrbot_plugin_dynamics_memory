@@ -32,24 +32,30 @@ def source_time(turns, atom_type, content):
     return anchor, metadata
 
 
-def validate_local_payload(extracted, turns):
+def validate_local_payload(extracted, turns, *, local=True):
     """A malformed empty answer must never acknowledge the original batch."""
     if not isinstance(extracted, dict) or not isinstance(extracted.get("memories"), list):
         raise ValueError("Missing memory array")
-    valid_ids = {str(t.id) for t in turns}
+    valid_ids = {t.id for t in turns if t.id > 0}
+    if extracted.get("error") or str(extracted.get("result", "")).lower() == "error":
+        raise ValueError("Extraction returned an error")
     for name in ("memories", "traits", "events", "culture"):
         rows = extracted.get(name, [])
-        if not isinstance(rows, list) or (len(rows) > (4 if name == "memories" else 1)):
+        if not isinstance(rows, list) or (local and len(rows) > (4 if name == "memories" else 1)):
             raise ValueError(f"Invalid local extraction list: {name}")
         for row in rows:
             if not isinstance(row, dict):
                 raise ValueError("Invalid extraction item")
             ids = row.get("evidence_ids")
-            if name == "culture" and isinstance(row.get("sources"), list) and row["sources"]:
+            if name == "culture" and row.get("sources"):
+                if not isinstance(row["sources"], list) or (ids is not None and (
+                    not isinstance(ids, list) or any(type(i) is not int or i not in valid_ids for i in ids)
+                )):
+                    raise ValueError("Invalid culture references")
                 ids = [s.get("evidence_id", s.get("id")) if isinstance(s, dict) else None for s in row["sources"]]
             if not isinstance(ids, list) or not ids:
                 raise ValueError("Missing extraction evidence")
-            if any(str(eid) not in valid_ids for eid in ids):
+            if any(type(eid) is not int or eid not in valid_ids for eid in ids):
                 raise ValueError("Invalid extraction evidence")
             if name == "memories" and (not isinstance(row.get("content"), str) or not row["content"].strip()):
                 raise ValueError("Missing memory content")
@@ -64,17 +70,50 @@ def local_profile(enabled):
         "纠正旧事时以本人最新表述为准。每条只写一个事实，带发言人称呼，避免跨人归因。不为每句话凑一条记忆。"
         "最多4条记忆，单项不超过60字。学习特征、群史事件、群文化各至多1条，只保留多次独立佐证的稳定特征、"
         "明确重要事件或已有共识的群梗。没有就用空数组。四个数组都要输出。",
-        {"group_sampling": "memory_extract", "call_type": "memory_extract"},
+        {"group_sampling": "memory_extract"},
     )
 
 
-def local_batch(service, umo, limit, local):
+def allowed_sources(service, turns):
+    if not service.allowed:
+        return True
+    from .preference_access import contributors
+
+    for turn in turns:
+        if not service.allowed(turn.umo, sender_id=turn.sender_id):
+            return False
+        if service.config.get("access_control_whitelist_enabled") or service.config.get("access_control_disabled_ids"):
+            authors = contributors(turn.sender_id, turn.metadata) - {"bot", "self", str(turn.metadata.get("bot_id"))}
+            if any(not service.allowed(turn.umo, sender_id=uid) for uid in authors):
+                return False
+    return True
+
+
+def local_batch(service, umo, limit):
     now = time.monotonic()
-    if local:
-        for eid, until in service._deferred_until.copy().items():
-            if until <= now:
-                service._deferred_until.pop(eid, None)
-    deferred = set(service._deferred_until) if local else set()
+    for eid, until in service._deferred_until.copy().items():
+        if until <= now:
+            service._deferred_until.pop(eid, None)
+    deferred = set(service._deferred_until)
+    if service.allowed and (service.config.get("access_control_whitelist_enabled")
+                            or service.config.get("access_control_disabled_ids")):
+        # Formerly authorized rows stay pending. They cannot crowd eligible authors out of this page.
+        selected = []
+        cursor = None
+        while len(selected) < limit:
+            after = "AND (timestamp,id)>(?,?)" if cursor else ""
+            rows = service.store.fetchall(f"""SELECT * FROM evidence WHERE umo=? AND extracted=0 AND hidden=0
+                    {after} ORDER BY timestamp,id LIMIT 128""", (umo, *(cursor or ())))
+            for row in rows:
+                turn = service.store._row_to_evidence(row)
+                if turn.id not in deferred and allowed_sources(service, [turn]):
+                    selected.append(turn)
+                    if len(selected) == limit:
+                        break
+            if len(rows) < 128:
+                break
+            cursor = rows[-1]["timestamp"], rows[-1]["id"]
+        return selected
     turns = service.store.list_unextracted_evidence(umo, limit=limit + len(deferred))
     return [t for t in turns if t.id not in deferred][:limit]
 

@@ -54,6 +54,8 @@ def select_batch(
             store, f"{ELIGIBLE} AND umo=? AND persona_id=? AND is_private=?",
             (when, room, group["persona_id"], group["is_private"]),
         ):
+            if store.feedback.allowed and not store.feedback.allowed(room, sender_id=case.target_member_id):
+                continue
             if is_timing_miss(case) or uncertain(case):
                 if len(batch.skipped) < BATCH_LIMIT:
                     batch.skipped.append(case)

@@ -6,6 +6,8 @@ import json
 
 from chat_dynamics.sdk.growth import group_id
 
+from ..store import trait_sources
+
 _MAX_MATCHES = 64
 
 
@@ -48,13 +50,14 @@ def preview_rows(store, room, persona, name):
         (keys, room, group_id(room), persona, persona, keys, keys, limit),
     )
     cards = store.fetchall(
-        """SELECT id,revision,umo,member_id,value_json,status FROM learning_traits
+        f"""SELECT id,revision,umo,member_id,value_json,status FROM learning_traits
            WHERE umo=? AND category='impression' AND status IN ('active','hidden')
            AND (?='' OR persona_id IN ('',?)) AND CASE WHEN json_valid(value_json) THEN (
                memory_fold(member_id) IN (SELECT value FROM json_each(?))
                OR memory_fold(json_extract(value_json,'$.member_name')) IN (SELECT value FROM json_each(?))
                OR EXISTS (SELECT 1 FROM json_each(value_json,'$.aliases') WHERE type='text'
                    AND memory_fold(value) IN (SELECT value FROM json_each(?)))) ELSE 0 END
+           AND (status='hidden' OR ({trait_sources.VISIBLE}))
            ORDER BY updated_at DESC LIMIT ?""",
         (room, persona, persona, keys, keys, keys, limit),
     )

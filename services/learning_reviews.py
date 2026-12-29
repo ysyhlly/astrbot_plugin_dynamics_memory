@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 
 from ..store.learning_signals import validate_review
+from ..store.trait_sources import public_value
 
 
 @contextmanager
@@ -44,7 +45,7 @@ def undo_approval(store, review, actor):
                 "SELECT value_json,evidence_ids_json FROM learning_trait_revisions WHERE trait_id=? AND revision=?",
                 (tid, prev),
             )
-            if (not snapshot or store.loads_json(snapshot["value_json"]) != before.get("value")
+            if (not snapshot or public_value(store.loads_json(snapshot["value_json"])) != before.get("value")
                     or store.loads_json(snapshot["evidence_ids_json"]) != before.get("evidence_ids")):
                 raise ValueError("Learning review conflict: missing or changed prior revision.")
         rolled = store.rollback_trait(tid, target_revision=prev or None, actor=actor)

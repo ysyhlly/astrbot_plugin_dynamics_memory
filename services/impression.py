@@ -17,16 +17,17 @@ from ..models import LearningTrait
 from ..store import UnifiedMemoryStore
 from .address_preferences import current
 from .impression_memories import _loads_list, select_memories
+from .impression_sources import MAX_SOURCES, RefreshInputs, Sources
 from .learning import (
     LearningService,
     PersonaRedlineError,
     _clip,
-    _format_member_trait_line,
     format_impression_compact,
     validate_persona_redlines,
 )
 from .member_exchanges import filter_memories, member_turns
 from .member_identity import PREVIEW_USER, directory, matched_members, usable_name
+from .runtime_helpers import background_provider
 from .speaker_recall import detect_speaker_recall_intent, resolve_recall_umos
 from .text_utils import build_fts_query, has_substantive_signal, parse_json_object
 
@@ -325,7 +326,9 @@ class ImpressionService:
 
         u_turns = member_turns(self.store, umo, mid, persona_id, _collect_bot_stop_names(self.store, [umo], persona_id))
         member_ev_ids = {int(r["id"]) for r in u_turns}
-        interactions, utterances, sample_ev_ids, seen_utt = [], [], [], set()
+        interactions, utterances, seen_utt = [], [], set()
+        cue_turns = {}
+        cited = Sources()
         for ur in u_turns:
             txt = _clip(str(ur["text"] or ""), 110)
             if not txt or len(txt) < 2 or not has_substantive_signal([{"text": txt, "sender_id": mid}]):
@@ -333,19 +336,22 @@ class ImpressionService:
             eid, reply_bot = int(ur["id"]), ur["answer"]
             if ur["interaction"] and len(interactions) < 8:
                 interactions.append(f"群友: {txt}" + (f" -> Bot回复: {_clip(reply_bot, 90)}" if reply_bot else ""))
-                sample_ev_ids.append(eid)
+                cited.include([eid, ur["answer_id"]] if reply_bot else [eid])
             elif len(utterances) < 12 and txt.casefold() not in seen_utt:
                 seen_utt.add(txt.casefold())
                 utterances.append(("对其他群友说（非对 Bot）：" if ur.get("to_peer") else "群内发言：") + txt)
-                sample_ev_ids.append(eid)
+                cited.include([eid])
+            else:
+                continue
+            # Only the member's own samples, before adding prompt labels or an answer.
+            if not ur.get("to_peer") and len(ur["text"]) <= 140 and len(cue_turns) < 4:
+                cue_turns[eid] = ur["text"]
 
         mem_rows = self._fetch_member_candidate_memories(umo, identities, member_ev_ids, persona_id=persona_id, limit=180)
-        chosen_mems, memory_ev_ids = select_memories(
-            self.store, umo, mid, mem_rows, name_idents, ident_cf_set, names,
+        trait_lines = cited.trait_lines(self.store.list_traits(umo, persona_id=persona_id, member_id=mid, status="active"))
+        chosen_mems = select_memories(
+            self.store, umo, mid, mem_rows, name_idents, ident_cf_set, names, cited,
         )
-        sample_ev_ids.extend(memory_ev_ids)
-
-        trait_lines = [line for t in self.store.list_traits(umo, persona_id=persona_id, member_id=mid, status="active") if t.category != "impression" and (line := _format_member_trait_line(t))][:8]
         rel_lines = [
             f"与 {r['member_b_name'] if r['member_a'] == mid else r['member_a_name']}（{r['intimacy_level']}·{r['tone']}，互动{r['hits']}次）"
             for r in (self.store.relations.paginate_relations(umo, member_id=mid, limit=3, offset=0).get("items") or ())
@@ -361,7 +367,7 @@ class ImpressionService:
             "rejected_name": address.rejected if address else "",
             "memories": chosen_mems, "interactions": interactions, "utterances": utterances,
             "traits": trait_lines, "relations": rel_lines,
-            "evidence_ids": list(dict.fromkeys(i for i in sample_ev_ids if i > 0))[:20],
+            "evidence_ids": sorted(cited.ids), "cue_turns": cue_turns,
         }
 
     def build_impression_prompt(
@@ -398,6 +404,7 @@ class ImpressionService:
         self, umo: str, member_id: str, value: dict[str, Any], *, persona_id: str = "",
         evidence_ids: list[int] | None = None, reason: str = "impression_refresh", actor: str = "system",
         nickname_sources: dict[str, list[int]] | None = None,
+        materials_digest: str = "",
     ) -> LearningTrait:
         """Validate persona redlines and persist impression card (short transaction + revision history)."""
         mid = str(member_id or "").strip()
@@ -408,6 +415,8 @@ class ImpressionService:
             value = {**value, "aliases": [a for a in value.get("aliases", ()) if a not in nickname_sources]}
         checked = validate_persona_redlines("impression", IMPRESSION_TRAIT_KEY, value, extra_forbidden=self.learning._extra_forbidden())
         checked.setdefault("updated_at", time.time())
+        if materials_digest:
+            checked["materials_digest"] = materials_digest
         if nickname_sources is not None:
             # Never let a reviewed name become an independent card alias on
             # the next refresh, including when the LLM echoes it in prose.
@@ -416,7 +425,7 @@ class ImpressionService:
         eff_persona = existing.persona_id if existing is not None else persona_id
         trait = LearningTrait(
             umo=umo, persona_id=eff_persona, member_id=mid, category="impression", trait_key=IMPRESSION_TRAIT_KEY,
-            value=checked, evidence_ids=[int(i) for i in dict.fromkeys(evidence_ids or []) if int(i) > 0][:20],
+            value=checked, evidence_ids=[int(i) for i in dict.fromkeys(evidence_ids or []) if int(i) > 0][:MAX_SOURCES],
         )
         saved, _ = self.store.upsert_trait(trait, reason=reason, actor=actor)
         return self.store.get_trait(saved.id) if nickname_sources is not None else saved
@@ -428,9 +437,12 @@ class ImpressionService:
             return str(await fn(user_prompt, system=system_prompt) or "")
         if self.handle is None:
             raise RuntimeError("No ExtensionHandle or llm_chat callback configured for ImpressionService.")
-        llm_pid = str(self.config.get("provider_settings_background_llm_provider_id") or self.config.get("learning_analysis_provider") or self.config.get("provider_settings_llm_provider_id") or "").strip()
-        opts = {"group_sampling": "member_impression", "call_type": "member_impression"} if supports_local(llm_pid, "structured") else {}
-        return str(await self.handle.llm.chat(user_prompt, system=system_prompt, provider_id=llm_pid, timeout=_IMPRESSION_CHAT_TIMEOUT_S, umo=umo, **opts) or "")
+        llm_pid = background_provider(self.config)
+        opts = {"group_sampling": "member_impression"} if supports_local(llm_pid, "structured") else {}
+        return str(await self.handle.llm.chat(
+            user_prompt, system=system_prompt, provider_id=llm_pid, timeout=_IMPRESSION_CHAT_TIMEOUT_S,
+            umo=umo, call_type="member_impression", **opts,
+        ) or "")
 
     async def refresh_member_impression(
         self, umo: str, member_id: str, *, persona_id: str = "", member_name: str = "",
@@ -458,15 +470,21 @@ class ImpressionService:
         if not force and not elig["needs_refresh"]:
             return _refresh_result(True, "skipped", elig["reason"], umo, mid, elig["member_name"])
 
-        existing = await self.store.arun(lambda: self._find_impression_in_umo(umo, mid, persona_id=persona_id))
-        materials = await self.store.arun(lambda: self.collect_member_materials(umo, mid, persona_id=persona_id, member_name=member_name))
+        try:
+            inputs = await self.store.arun(lambda: RefreshInputs.capture(self, umo, mid, persona_id, member_name))
+        except ValueError:
+            return _refresh_result(False, "skipped", "invalid_sources", umo, mid, member_name)
+        existing, materials = inputs.existing, inputs.materials
         mat_sum = {k: len(materials[k]) for k in ("memories", "interactions", "utterances", "traits")} | {"message_count": materials["stats"]["message_count"]}
         if not materials["evidence_ids"] and not force:
             return _refresh_result(True, "skipped", "no_member_sources", umo, mid, materials["member_name"], materials_summary=mat_sum)
         if not (materials["memories"] or materials["interactions"] or materials["utterances"] or materials["traits"]):
             return _refresh_result(True, "skipped", "no_materials", umo, mid, materials["member_name"], materials_summary=mat_sum)
 
-        sys_prompt, user_prompt = self.build_impression_prompt(materials, existing=existing)
+        if not force and not dry_run and existing and existing.value.get("materials_digest") == inputs.digest:
+            return _refresh_result(True, "skipped", "unchanged_materials", umo, mid, materials["member_name"],
+                                   materials_summary=mat_sum)
+        sys_prompt, user_prompt = self.build_impression_prompt(materials, existing=inputs.anchor)
         if dry_run:
             return _refresh_result(True, "dry_run", "dry_run", umo, mid, materials["member_name"], trait=existing.to_dict() if existing else None, materials_summary=mat_sum)
 
@@ -490,12 +508,7 @@ class ImpressionService:
             if _unsupported_address(parsed, materials.get("bot_terms", []), umo):
                 return _refresh_result(False, "skipped", "unsupported_bot_address", umo, mid, materials["member_name"])
             eff_reason = reason or ("impression_evolve" if existing else "impression_init")
-            saved = await self.store.arun(
-                lambda: self.save_impression(
-                    umo, mid, payload, persona_id=persona_id, evidence_ids=materials["evidence_ids"],
-                    reason=eff_reason, actor=actor, nickname_sources=materials["nickname_sources"],
-                )
-            )
+            saved = await self.store.arun(lambda: inputs.save(self, persona_id, payload, eff_reason, actor))
             if self.followup_queue is not None:
                 await self.store.arun(
                     lambda: self.followup_queue.capture_from_impression(umo, mid, materials["member_name"], materials, persona_id=persona_id)
@@ -521,7 +534,7 @@ class ImpressionService:
 
         exclude_ids = {str(x).strip() for x in exclude_member_ids if str(x).strip()} | {"", "bot", "system"}
         bot_stops = _collect_bot_stop_names(self.store, umos, persona_id)
-        members = directory(self.store, umos, persona_id, include_evidence=True)
+        members = directory(self.store, umos, persona_id, include_evidence=True, mention_text=clean_q)
         return matched_members(members, clean_q, exclude_ids, lambda a: _is_valid_mention_alias(a, bot_stops), cap)
 
     def build_reply_impression_block(

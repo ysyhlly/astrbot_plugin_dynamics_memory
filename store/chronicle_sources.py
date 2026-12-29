@@ -36,9 +36,17 @@ def checked_digest(
     repo: ChronicleStore, umo: str, ids: list[int], *, blocked: set[str] | None = None,
     persona: str = "", expected: str | None = None,
 ) -> str:
+    turns = repo.store.get_evidence_by_ids(umo, citations(ids))
+    return validate_turns(repo, umo, ids, turns, blocked=blocked, persona=persona, expected=expected)
+
+
+def validate_turns(
+    repo: ChronicleStore, umo: str, ids: list[int], turns: list[EvidenceTurn], *,
+    blocked: set[str] | None, persona: str = "", expected: str | None = None,
+) -> str:
+    """Apply identical contributor, scope and snapshot checks to single and batched reads."""
     from ..services.preference_access import contributors
 
-    turns = repo.store.get_evidence_by_ids(umo, citations(ids))
     personas = {t.persona_id for t in turns if t.persona_id}
     if persona:
         personas.add(persona)

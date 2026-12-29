@@ -18,11 +18,19 @@ from ..store import UnifiedMemoryStore
 from ..store.maintenance import maintain_memories
 from ..store.memory_conflicts import expired_plan, source_digest, transition
 from .chronicle import ChronicleService
-from .extraction_commit import commit_batch, local_batch, local_profile, source_time, validate_local_payload
-from .extraction_policy import TAIL_NEIGHBOR_SECONDS, TAIL_SECONDS, BatchStats, local_limit
+from .extraction_commit import (
+    allowed_sources,
+    commit_batch,
+    local_batch,
+    local_profile,
+    source_time,
+    validate_local_payload,
+)
+from .extraction_policy import TAIL_NEIGHBOR_SECONDS, TAIL_SECONDS, BatchStats, local_limit, text_evidence
 from .learning import LearningService, PersonaRedlineError
 from .memory_attribution import attribution_mismatch, source_fields
 from .memory_relation import proposals
+from .runtime_helpers import background_provider
 from .text_utils import build_fts_query, has_substantive_signal, index_text, parse_json_object
 
 logger = logging.getLogger("dynamics_memory.extraction")
@@ -30,15 +38,6 @@ logger = logging.getLogger("dynamics_memory.extraction")
 _MAX_BATCH_POISON_RETRIES = 2
 _EXTRACTION_CHAT_TIMEOUT_S = 90.0
 _EXTRACTION_EMBED_TIMEOUT_S = 12.0
-
-
-def _safe_int(value: Any) -> int | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _safe_float(value: Any, default: float, *, low: float = 0.0, high: float = 1.0) -> float:
@@ -56,12 +55,9 @@ def _safe_float(value: Any, default: float, *, low: float = 0.0, high: float = 1
 def _valid_evidence_ids(raw_ids: Any, valid_ids: set[int]) -> list[int]:
     if not isinstance(raw_ids, list):
         return []
-    out: list[int] = []
-    for raw in raw_ids:
-        parsed = _safe_int(raw)
-        if parsed is not None and parsed in valid_ids and parsed not in out:
-            out.append(parsed)
-    return out
+    if any(type(i) is not int or i <= 0 or i not in valid_ids for i in raw_ids):
+        return []
+    return list(dict.fromkeys(raw_ids))
 
 
 class UnifiedExtractionService:
@@ -75,6 +71,7 @@ class UnifiedExtractionService:
         handle: ExtensionHandle,
         config: dict[str, Any] | None = None,
         *,
+        allowed=None,
         feedback_distill: Any = None,
         followup_queue: Any = None,
     ) -> None:
@@ -82,6 +79,7 @@ class UnifiedExtractionService:
         self.learning = learning
         self.chronicle = chronicle
         self.handle = handle
+        self.allowed = allowed
         self.feedback_distill = feedback_distill
         self.followup_queue = followup_queue
         if config is not None:
@@ -144,13 +142,10 @@ class UnifiedExtractionService:
     ) -> dict[str, Any]:
         limit = max(1, int(batch_size or self.config["extraction_batch_size"]))
         threshold = max(1, int(min_turns if min_turns is not None else self.config["extraction_min_turns"]))
-        route = (self.config.get("provider_settings_background_llm_provider_id")
-                 or self.config.get("learning_analysis_provider")
-                 or self.config.get("provider_settings_llm_provider_id") or "")
-        llm_pid = str(route).strip()
+        llm_pid = background_provider(self.config)
         local = supports_local(llm_pid, "structured")
         prefetch = max(limit, threshold, min(64, 2 * threshold) if local else 0)
-        turns = await self.store.arun(lambda: local_batch(self, umo, prefetch, local))
+        turns = await self.store.arun(lambda: local_batch(self, umo, prefetch))
         if tail_before is not None:
             # A previously queued job cannot promote a newer first item after a
             # withdrawal, competing extraction, or retry deferral.
@@ -168,11 +163,12 @@ class UnifiedExtractionService:
                     or (local and turn.timestamp - turns[i-1].timestamp > 3600)):
                 turns = turns[:i]
                 break
-        while local and len(turns) > 1 and tuple(t.id for t in turns) in self._poison_counts:
+        while len(turns) > 1 and tuple(t.id for t in turns) in self._poison_counts:
             turns = turns[:max(1, len(turns) // 2)]
         turn_ids = [t.id for t in turns]
         batch_key = tuple(turn_ids)
-        if not has_substantive_signal(turns):
+        submitted = text_evidence(turns)
+        if not has_substantive_signal(submitted):
             await self.store.arun(lambda: commit_batch(self.store, umo, turns, lambda: {}))
             self._poison_counts.pop(batch_key, None)
             return {"skipped": True, "reason": "no_substantive_signal", "processed_turns": len(turn_ids)}
@@ -181,7 +177,7 @@ class UnifiedExtractionService:
         tok = str(self.config.get("tokenizer", "builtin"))
 
         def _load_existing() -> list[dict[str, Any]]:
-            batch_q = build_fts_query(" ".join(t.text[:160] for t in turns), tokenizer=tok, max_terms=16)
+            batch_q = build_fts_query(" ".join(t.text[:160] for t in submitted), tokenizer=tok, max_terms=16)
             matched = (
                 [rec.to_dict() for rec, _ in self.store.search_memories_fts(umo, batch_q, persona_id=effective_persona, limit=6)]
                 if batch_q
@@ -193,6 +189,10 @@ class UnifiedExtractionService:
             for m in (*matched, *recent):
                 mid = int(m.get("id") or 0)
                 if mid and mid not in seen_ids and m.get("persona_id") == effective_persona:
+                    if self.allowed and not self.allowed(umo):
+                        sources = self.store.get_evidence_by_ids(umo, m["evidence_ids"])
+                        if not sources or not allowed_sources(self, sources):
+                            continue
                     try:
                         digest = source_digest(self.store, umo, effective_persona, m["evidence_ids"])
                     except ValueError:
@@ -202,7 +202,9 @@ class UnifiedExtractionService:
             return merged[:10]
 
         existing = await self.store.arun(_load_existing)
-        prompt = self._build_batch_prompt(turns, existing)
+        if not allowed_sources(self, turns):
+            return {"skipped": True, "reason": "scope_changed", "processed_turns": 0}
+        prompt = self._build_batch_prompt(submitted, existing)
 
         prompt_suffix, options = local_profile(local)
         learn = self.config.get("learning_enabled", True) and not any(
@@ -215,6 +217,7 @@ class UnifiedExtractionService:
             raw_reply = await self.handle.llm.chat(
                 prompt,
                 system=system,
+                call_type="memory_extract",
                 **options,
                 provider_id=llm_pid,
                 timeout=_EXTRACTION_CHAT_TIMEOUT_S,
@@ -223,11 +226,7 @@ class UnifiedExtractionService:
             extracted = parse_json_object(raw_reply)
             if not learn or self.config.get("learning_enabled") is False:
                 extracted.pop("traits", None)
-            if local:
-                validate_local_payload(extracted, turns)
-            for key in ("memories", "traits", "events", "culture"):
-                if key in extracted and not isinstance(extracted[key], list):
-                    raise ValueError(f"Invalid extraction list: {key}")
+            validate_local_payload(extracted, submitted, local=local)
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             self.last_error = err_msg[:240]
@@ -239,25 +238,17 @@ class UnifiedExtractionService:
                              and getattr(exc, "code", None) == "structured_output_failed")
             is_parse_err = rejected_json or isinstance(exc, (ValueError, json.JSONDecodeError, TypeError))
             poisoned = self._record_poison(batch_key) if is_parse_err else False
-            if local and poisoned and len(turn_ids) > 1:
-                poisoned = False
-            deferred = poisoned and local
+            deferred = poisoned and len(turn_ids) == 1
             if deferred:
-                # Leave the original evidence pending, but let other messages make progress.
+                # Keep the evidence pending across restarts. Skip this row during the retry cooldown.
                 self._deferred_until[turn_ids[0]] = time.monotonic() + 1800.0
                 self._poison_counts.pop(batch_key, None)
-                poisoned = False
-            if poisoned:
-                logger.warning("Marking poisoned extraction batch for %s after repeated parse failure: %s", umo, err_msg)
-                await self.store.arun(lambda: commit_batch(self.store, umo, turns, lambda: {}))
-                self._poison_counts.pop(batch_key, None)
-            else:
-                logger.warning("Unified extraction failed for %s (will retry): %s", umo, err_msg)
+            logger.warning("Unified extraction failed, retry pending (%s)", type(exc).__name__)
             return {
                 "skipped": False,
                 "error": err_msg, "batch_size": len(turn_ids),
-                "poisoned": poisoned, "deferred": deferred, "split": local and is_parse_err and len(turn_ids) > 1,
-                "processed_turns": len(turn_ids) if poisoned else 0,
+                "poisoned": False, "deferred": deferred, "split": is_parse_err and len(turn_ids) > 1,
+                "processed_turns": 0,
             }
         self.last_error = ""
         self.last_error_at = 0.0
@@ -335,9 +326,15 @@ class UnifiedExtractionService:
                         exc,
                     )
 
+        # Recheck and acknowledge the whole original batch atomically. Only model-visible
+        # rows may substantiate a memory, event, or learning proposal.
+        evidence = text_evidence(turns) if acknowledge else turns
+
         def persist():
             def write():
-                return self._persist(umo, persona_id, turns, extracted, raw_memories, embeddings, offered)
+                if not allowed_sources(self, turns):
+                    raise ValueError("Memory scope changed during extraction")
+                return self._persist(umo, persona_id, evidence, extracted, raw_memories, embeddings, offered)
             if acknowledge:
                 return commit_batch(self.store, umo, turns, write)
             with self.store.transaction() as conn:

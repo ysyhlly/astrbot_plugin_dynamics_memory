@@ -5,6 +5,8 @@ import re
 import time
 from collections import Counter, deque
 
+from ..store.chronicle_sources import revoked
+
 TAIL_SECONDS = 1800.0
 # Coalesce neighbours only when the oldest item is due. Preserve recent context.
 TAIL_NEIGHBOR_SECONDS = 900.0
@@ -12,6 +14,17 @@ BUSY_BATCH = 10
 BASE_BATCH = 7
 _MAX_DENSE_CHARS = 1000
 _HIGH_VALUE = re.compile(r"记住|不是|改成|更正|纠正|从不|不喜欢|以后|搬到|承诺|约定|取消|改期|计划|答应|宠物|叫做")
+_MEDIA_ONLY = re.compile(r"(?:\[(?:图片|表情|动画表情|Image|Sticker|Emoji)\]\s*)+", re.I)
+
+
+def text_evidence(turns):
+    """Exclude unaddressed media placeholders from the text model, never from the evidence store."""
+    visible = [t for t in turns if not revoked(t.metadata)]
+    quoted = {str(t.metadata["reply_to_id"]) for t in visible if t.metadata.get("reply_to_id")}
+    anchored = ("reply_to_id", "reply_to_sender_id", "reply_sender_id", "quoted_author_id", "reply_text",
+                "reply_to_text", "mentioned_ids", "mentions_bot", "reply_to_bot")
+    return [t for t in visible if not _MEDIA_ONLY.fullmatch(t.text.strip()) or t.message_id in quoted
+            or any(t.metadata.get(key) for key in anchored)]
 
 
 def local_limit(turns, threshold: int, limit: int) -> int:

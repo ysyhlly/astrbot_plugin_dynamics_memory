@@ -364,6 +364,7 @@ def register_memory_api(
         raw_use_rerank = draft.get("enable_rerank", q.get("use_rerank"))
         use_vector = _as_bool(raw_use_vec, True) if raw_use_vec is not None else None
         use_rerank = _as_bool(raw_use_rerank, True) if raw_use_rerank is not None else None
+        rerank_status = {"executed": False, "reason": "no_scope"}
         hits = (
             await recall.recall(
                 umo,
@@ -379,7 +380,7 @@ def register_memory_api(
                 temporal_weight=temp_w,
                 decay_half_life_days=half_life,
                 use_vector=use_vector,
-                use_rerank=use_rerank,
+                use_rerank=use_rerank, rerank_status=rerank_status,
             )
             if umo
             else []
@@ -401,6 +402,7 @@ def register_memory_api(
                 "enable_vectors": bool(recall.config.get("enable_vectors", True) if use_vector is None else use_vector),
                 "enable_rerank": bool(recall.config.get("enable_rerank", True) if use_rerank is None else use_rerank),
             },
+            "rerank_status": rerank_status,
             "active_retriever": handle.slots.get_active("memory.retriever"),
             "active_reranker": handle.slots.get_active("memory.reranker"),
         }
@@ -442,11 +444,10 @@ def register_memory_api(
                     umo=scope, domain=str(q.get("domain", "")).strip(),
                     status=str(q.get("status", "pending")).strip(), limit=limit, offset=offset,
                 )
+            review_board.annotate_manual(store, page["items"], chronicle_store)
             culture_reviews.annotate(chronicle_store, page)
-            visibility = review_board.FeedbackVisibility(store)
             for item in page["items"]:
                 review_data(store, item)
-                item["manual_only"] = review_board.manual_only(store, store.get_review(item["id"]), visibility)
                 if item.get("kind") == "memory_conflict":
                     old_id = _as_int((item.get("payload") or {}).get("old_memory_id"), 0)
                     old_mem = store.get_memory(old_id) if old_id > 0 else None

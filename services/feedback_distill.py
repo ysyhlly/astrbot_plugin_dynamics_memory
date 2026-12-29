@@ -27,6 +27,7 @@ from .feedback_lineage import FeedbackLineage, is_group_umo, source_ids
 from .feedback_utils import find_duplicate_lesson
 from .feedback_verdict import effective_signal
 from .learning import LearningService, PersonaRedlineError, _clip
+from .runtime_helpers import background_provider
 from .text_utils import parse_json_object
 
 logger = logging.getLogger("dynamics_memory.feedback_distill")
@@ -149,13 +150,7 @@ class FeedbackDistillService:
         return lock
 
     def _select_provider_id(self) -> str:
-        return str(
-            self.config.get("feedback_eval_provider_id")
-            or self.config.get("provider_settings_background_llm_provider_id")
-            or self.config.get("learning_analysis_provider")
-            or self.config.get("provider_settings_llm_provider_id")
-            or ""
-        ).strip()
+        return background_provider(self.config, feedback=True)
 
     def _forbidden_phrases(self) -> list[str]:
         try:
@@ -311,13 +306,13 @@ class FeedbackDistillService:
             rules += "\n私聊只可形成本会话内的建议，persona_global_lessons 必须为空。"
         elif not allow_global:
             rules += "\n本批仅可形成本群建议，persona_global_lessons 必须为空。"
-        options = {"group_sampling": "feedback_distill", "call_type": "feedback_distill"} if local else {}
+        options = {"group_sampling": "feedback_distill"} if local else {}
         valid_ids = {c.id for c in cases}
         received = False
         try:
             raw_reply = await self.handle.llm.chat(
                 prompt, system=FEEDBACK_DISTILL_SYSTEM_PROMPT + rules, provider_id=pid,
-                timeout=_DISTILL_CHAT_TIMEOUT_S, umo=umo, **options,
+                timeout=_DISTILL_CHAT_TIMEOUT_S, umo=umo, call_type="feedback_distill", **options,
             )
             received = True
             parsed = json.loads(raw_reply, object_pairs_hook=_unique_fields) if local else parse_json_object(raw_reply)
