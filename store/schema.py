@@ -516,13 +516,14 @@ NEW_MEMORY_ID = "CAST(CASE WHEN json_valid(payload_json) THEN json_extract(paylo
 
 def apply_memory_extensions(conn: sqlite3.Connection) -> None:
     """Additive migration, also for existing v8 databases. Keep all historic cue IDs and keys."""
-    from . import feedback_revisions, privacy_state, source_checks
+    from . import feedback_revisions, privacy_state, raw_sources, source_checks
     from .cue_sources import install_cue_sources
     from .feedback_store import install_feedback_indexes
     from .quote_links import install
 
     install(conn)
     privacy_state.install(conn)
+    raw_sources.install(conn)
     # Record the legacy boundary once. A missing digest on a new event is not a legacy source.
     conn.execute("""INSERT OR IGNORE INTO _sdk_schema_meta(key,value)
         SELECT 'legacy_chronicle_max_id',coalesce(min(id)-1,(SELECT max(id) FROM chronicle_events),0)

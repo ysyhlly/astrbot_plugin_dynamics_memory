@@ -17,7 +17,8 @@ def config_handlers(handle, store, base, configs, args, as_bool, manager, schema
 
     routes = getattr(getattr(handle, "hub", None), "model_routes", None)
     def indexed():
-        return store.fetchone("SELECT 1 FROM memories WHERE embedding IS NOT NULL LIMIT 1")
+        return (store.fetchone("SELECT 1 FROM memories WHERE embedding IS NOT NULL LIMIT 1")
+                or store.fetchone("SELECT 1 FROM raw_vectors LIMIT 1"))
 
     binding = routes.bind(handle, lambda: configs[0], activate, indexed) if routes is not None else None
 

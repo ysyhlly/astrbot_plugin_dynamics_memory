@@ -12,6 +12,7 @@ from chat_dynamics.sdk.model_profiles import supports as supports_local
 from .command_helpers import normalize_persona_id
 from .extraction_policy import BASE_BATCH, BUSY_BATCH, TAIL_SECONDS
 from .feedback_batches import select_batch
+from .memory_mode import lean_enabled
 from .runtime_helpers import background_provider
 
 MAINTENANCE_INTERVAL_S = 3600.0
@@ -101,14 +102,17 @@ async def schedule_extractions(rt, event, now, *, _followup=0, _until=0.0):
     sweep = local and bool(_followup or not origin or (sep and now - rt._last_extract_sweep.get(account, 0) >= 55))
     if sweep and origin and not _followup:
         rt._last_extract_sweep[account] = now
-    floor = max(threshold, _BACKLOG_MIN if _followup == 1 else 28)
     if _followup:
+        floor = _backlog_floor(threshold, _followup)
         # Never use the small/old-tail exception for catch-up. Do not import
         # another session's persona, even from the event that funded the pass.
         targets = await rt.store.arun(lambda: find_ready_extraction_umos(rt, "", floor, now, include_tail=False))
         targets = [(u, threshold) for u, minimum in targets if minimum == floor]
     else:
         targets = await rt.store.arun(lambda: find_ready_extraction_umos(rt, "" if sweep else origin, threshold, now))
+        if not local and rt.config.get("lean_extraction_groups") and rt.config.get("raw_memory_groups"):
+            extra = await rt.priority_extraction.sweep(event, now)
+            targets = list(dict(targets + extra).items())
     if sweep and origin:
         targets = [row for row in targets if row[0].partition(":")[0] == account]
     if background_paused(rt) or (local and rt._inflight_extractions) or local != _local_route(rt):
@@ -116,11 +120,34 @@ async def schedule_extractions(rt, event, now, *, _followup=0, _until=0.0):
     if _followup and time.monotonic() >= _until:
         return 0
     targets.sort(key=lambda row: rt._last_extract_run.get(row[0], 0.0))
+    return _enqueue_extraction(rt, event, now, targets, threshold, local, _followup, _until)
+
+
+def _backlog_floor(threshold, followup):
+    return max(threshold, _BACKLOG_MIN if followup == 1 else 28)
+
+
+def enqueue_priority(rt, umo, eid):
+    """Reserve through the same background owner, failure policy and per-room lock as normal batches."""
+    if background_paused(rt) or _local_route(rt) or not lean_enabled(rt.config, umo):
+        return False
+    event = IdleTickEvent(umo=umo)
+    return bool(_enqueue_extraction(rt, event, event.now, [(umo, 1)], 1, False, priority_id=eid))
+
+
+def enqueue_idle(rt, room, now, threshold, tail):
+    return _enqueue_extraction(rt, IdleTickEvent(umo=room), now, [(room, 1 if tail else threshold)], threshold, False)
+
+
+def _enqueue_extraction(rt, event, now, targets, threshold, local, _followup=0, _until=0.0, *, priority_id=0):
+    origin = str(event.umo or "")
     for umo, minimum in targets:
+        if not local and not priority_id and umo in rt._inflight_extractions and lean_enabled(rt.config, umo):
+            rt.priority_extraction.missed_idle(umo, now)
         if umo in rt._inflight_extractions or now < rt._extract_cooldown_until.get(umo, 0.0):
             continue
         rt._inflight_extractions.add(umo)
-        persona = normalize_persona_id(event.persona_id, rt.config) if not _followup and (not local or origin == umo) else ""
+        persona = normalize_persona_id(event.persona_id, rt.config) if not _followup and origin == umo else ""
         remaining = [2 if local and not _followup else 1]
         reserved = [True]
 
@@ -128,29 +155,40 @@ async def schedule_extractions(rt, event, now, *, _followup=0, _until=0.0):
             if owned[0]:
                 owned[0] = False
                 rt._inflight_extractions.discard(u)
+                if priority_id:
+                    return rt.priority_extraction.release(u)
+            return None
 
-        async def run(u=umo, p=persona, min_turns=minimum, allowance=remaining, release_job=release):
+        async def run(u=umo, p=persona, min_turns=minimum, allowance=remaining, release_job=release, owned=reserved):
             retry_after = 0.0
             cancelled = False
             attempted = False
             try:
-                if (background_paused(rt) or allowance[0] <= 0
+                if (not owned[0] or background_paused(rt) or allowance[0] <= 0
                         or local != _local_route(rt) or (_followup and time.monotonic() >= _until)):
                     return
+                if not local and (priority_id or min_turns < threshold):
+                    if not lean_enabled(rt.config, u) or rt.priority_extraction.closed:
+                        return
+                    if priority_id:
+                        selected_id = await rt.priority_extraction.pending(u, priority_id)
+                        if not selected_id or not owned[0]:
+                            return
                 # A queued catch-up may outlive a policy change, a manual extraction
                 # or a quiet period. Never turn it into a normal tiny tail job.
                 if _followup:
                     count = await rt.store.arun(lambda: rt.store.fetchone(
                         "SELECT COUNT(*) AS n FROM evidence WHERE umo=? AND hidden=0 AND extracted=0", (u,)))
                     if (rt.handle.disposed or not _local_route(rt) or not rt._is_umo_allowed(u)
-                            or time.monotonic() >= _until or not count or count["n"] < floor
+                            or time.monotonic() >= _until or not count or count["n"] < _backlog_floor(threshold, _followup)
                             or int(rt.config.get("extraction_min_turns", 6) or 6) != threshold
                             or time.time() < rt._extract_cooldown_until.get(u, 0.0)):
                         return
                 began = time.monotonic()
                 attempted = True
-                tail = local and min_turns < threshold
-                kwargs = {"tail_before": now - TAIL_SECONDS} if tail else {}
+                kwargs = {"tail_before": now - TAIL_SECONDS} if min_turns < threshold else {}
+                if priority_id:
+                    kwargs.update(priority=True, priority_id=selected_id)
                 result = await rt.extraction_service.extract_pending_turns(u, persona_id=p, min_turns=min_turns, **kwargs)
                 allowance[0] -= 1
                 # One extra short batch for a large backlog. Foreground work still preempts the job.
@@ -167,7 +205,7 @@ async def schedule_extractions(rt, event, now, *, _followup=0, _until=0.0):
                         allowance[0] -= 1
                 if result.get("error"):
                     retry_after = 12.0 if result.get("split") or result.get("deferred") else EXTRACT_FAILURE_COOLDOWN_S
-                elif result.get("reason") == "below_min_turns":
+                elif not priority_id and result.get("reason") == "below_min_turns":
                     retry_after = 60.0
             except asyncio.CancelledError:
                 # The gateway owns a preempted job until re-run or on_drop. Keep its reservation.
@@ -178,7 +216,7 @@ async def schedule_extractions(rt, event, now, *, _followup=0, _until=0.0):
                 raise
             finally:
                 if not cancelled:
-                    release_job()
+                    missed = release_job()
                     if retry_after:
                         rt._extract_cooldown_until[u] = time.time() + retry_after
                     elif attempted:
@@ -186,6 +224,8 @@ async def schedule_extractions(rt, event, now, *, _followup=0, _until=0.0):
 
             # Grant a fresh place at the back of the queue, never keep a slot
             # through another plugin's turn. The next job must pass admission again.
+            if missed is not None and not retry_after:
+                await rt.priority_extraction.resume_idle(u, missed)
             if (local and min_turns == threshold and not retry_after and not result.get("error")
                     and result.get("processed_turns") in (BASE_BATCH, BUSY_BATCH) and not rt.handle.disposed
                     and _followup < _BACKLOG_EXTRA and time.monotonic() - began < 20
@@ -203,6 +243,8 @@ async def schedule_extractions(rt, event, now, *, _followup=0, _until=0.0):
             release()
             raise
         if ok:
+            if priority_id:
+                return 1
             rt._last_extract_run[umo] = time.monotonic()
             if len(rt._last_extract_run) > 2048:
                 oldest = min(rt._last_extract_run, key=rt._last_extract_run.get)

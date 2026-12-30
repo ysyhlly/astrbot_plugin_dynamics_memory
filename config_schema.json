@@ -408,6 +408,22 @@
           "step": 1
         },
         {
+          "key": "raw_memory_groups",
+          "type": "text",
+          "default": "",
+          "label": "全量原文回忆群组",
+          "hint": "填写群号或完整会话 ID，多个用逗号分隔，* 表示所有允许的群。留空关闭。开启向量召回后，后台将符合权限的历史和新增原文分批送往已配置的嵌入模型。",
+          "tier": "basic"
+        },
+        {
+          "key": "lean_extraction_groups",
+          "type": "text",
+          "default": "",
+          "label": "精简记忆抽取群组",
+          "hint": "仅在已启用原文回忆的群生效。验证召回后填写群号或完整会话 ID，多个用逗号分隔，* 表示全部已启用群。清空后恢复常规抽取。",
+          "tier": "basic"
+        },
+        {
           "key": "enable_vectors",
           "type": "bool",
           "default": true,

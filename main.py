@@ -189,9 +189,9 @@ class DynamicsMemoryPlugin(Star):
         if (denied := self._tool_access_denied(event)) is not None:
             return {**denied, "hits": [], "impressions": []}
         sid, sname = helpers.event_sender(event)
-        pid = await helpers.resolve_event_persona(self.context, event, self.config)
+        recall_args = await helpers.recall_arguments(self.context, event, self.config)
         return await self.commands.tool_recall_memory(
-            helpers.event_umo(event), query, persona_id=pid, sender_id=sid, sender_name=sname, top_k=top_k
+            helpers.event_umo(event), query, sender_id=sid, sender_name=sname, top_k=top_k, **recall_args
         )
 
     @filter.llm_tool(name="memory_store")

@@ -8,6 +8,8 @@ from typing import Any
 from chat_dynamics.sdk.followup import matches_topic
 
 from ..store.memory_conflicts import expired_plan, source_digest
+from .memory_attribution import source_fields
+from .memory_evidence import preference_key
 
 _UNCERTAIN = re.compile(r"要不要|会不会|没决定|不确定|也许|假如|如果|可能|或者|听说|据说|猜测|考虑一下|想不想|[?？]|(?:吗|呢)[呀啊。 ]*$")
 _CHANGE = re.compile(
@@ -29,9 +31,37 @@ def _norm(s: str) -> str:
     return re.sub(r"[\W_]", "", unicodedata.normalize("NFKC", s).casefold())
 
 
+def reply_target(turn):
+    """Only an exact platform message ID and its recorded author identify a quote."""
+    meta = turn.metadata
+    ref = str(meta.get("reply_to_id") or meta.get("reply_to_msg_id") or "").strip()
+    author = source_fields(turn).get("reply_to_uid")
+    return author, ref
+
+
+def _quoted_sources(old, previous):
+    # A quoted invitation is a visibility dependency, not the author of a later commitment.
+    # Check the actual reply and the original row again; a stored marker alone is insufficient.
+    links = old.metadata.get("reply_context") if isinstance(old.metadata, dict) else None
+    if not isinstance(links, dict) or not 0 < len(links) <= 2:
+        return set()
+    by_id = {turn.id: turn for turn in previous}
+    quoted = set()
+    for child in previous:
+        parent_id = links.get(str(child.id))
+        parent = by_id.get(parent_id) if type(parent_id) is int else None
+        if (parent and child.role == parent.role == "user" and parent.message_id
+                and child.umo == parent.umo == old.umo and child.persona_id == parent.persona_id == old.persona_id
+                and (parent.timestamp, parent.id) < (child.timestamp, child.id)
+                and reply_target(child) == (parent.sender_id, parent.message_id)):
+            quoted.add(parent.id)
+    return quoted
+
+
 def classify(old: Any, new: Any, previous: list, current: list) -> str:
     """Conservative vetoes only. A possible contradiction still needs manual review."""
-    then = [e for e in previous if e.role == "user"]
+    quoted = _quoted_sources(old, previous)
+    then = [e for e in previous if e.role == "user" and e.id not in quoted]
     latest = [e for e in current if e.role == "user"]
     if not latest or (previous and not then):
         return "unsupported"
@@ -50,6 +80,14 @@ def classify(old: Any, new: Any, previous: list, current: list) -> str:
         for t in re.split(r"(?<=[！!？?。])", raw)
     ):
         return "uncertain"
+    if then and old.metadata.get("evidence_level"):
+        prior = {preference_key(t) for t in then}
+        latest_keys = {preference_key(t) for t in latest}
+        if len(prior) == len(latest_keys) == 1 and None not in prior and None not in latest_keys:
+            past, present = prior.pop(), latest_keys.pop()
+            if past[:2] != present[:2]:
+                return "unrelated"
+            return "same" if past == present else "possible_conflict"
     if _CHANGE.search(raw):
         return "correction"
     if _CANCEL.search(raw) and old.atom_type == "planned":

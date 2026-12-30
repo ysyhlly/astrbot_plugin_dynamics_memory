@@ -23,6 +23,28 @@ def capture(runtime, umo, persona):
     return current
 
 
+def bind_originals(runtime, ctx, persona, hits, ids, guard):
+    """Carry only rendered original IDs to delivery and recheck membership after budget waits."""
+    from .raw_recall import is_raw, revalidate
+
+    selected = [h for h in hits if h.memory_id in ctx.extra["memory_injected_ids"]
+                or (is_raw(h) and h.evidence_ids[0] in ids)]
+    owners = {e["sender_id"] for h in selected for e in h.evidence if e.get("sender_id")}
+    ctx.extra["memory_injected_evidence_ids"] = ids
+    ctx.extra["_memory_sources"] = sorted(owners.union(ctx.extra.get("_memory_sources", ())))
+    room, sender = ctx.umo, ctx.sender_id
+    reference = weakref.ref(runtime)
+
+    def current():
+        rt = reference()
+        if not rt or not guard():
+            return False
+        revision = rt.store.get_privacy_revision(room)
+        return revalidate(rt.recall_service, room, persona, sender, selected, revision) and guard()
+
+    ctx.memory_valid = current
+
+
 async def confirm(plugin, event, query):
     raw = extract_after_cmd(event, query)
     match = re.fullmatch(r"#?([1-9][0-9]{0,17})\s+#?([1-9][0-9]{0,17})", raw)

@@ -10,6 +10,7 @@ from typing import Any
 from ..models import MemoryRecord, compute_ttl
 from ..store import ChronicleStore, UnifiedMemoryStore
 from ..store.source_checks import LABELS, source_kind
+from . import raw_query, raw_recall
 from .avatar_cache import fetch_qq_avatars
 from .chronicle import ChronicleService
 from .command_helpers import (  # noqa: F401 - re-exported for backward compatibility
@@ -28,6 +29,7 @@ from .command_helpers import (  # noqa: F401 - re-exported for backward compatib
 )
 from .impression import ImpressionService
 from .learning import LearningService
+from .memory_mode import raw_enabled
 from .recall import HybridRecallService
 from .relation_graph import build_social_graph, render_social_graph_png
 from .text_utils import index_text
@@ -359,18 +361,31 @@ class MemoryCommandSuite:
         sender_id: str = "",
         sender_name: str = "",
         top_k: int = 5,
+        trigger_id: str = "",
+        raw_persona_id: str | None = None,
     ) -> dict[str, Any]:
         if self.config.get("agent_tools_enable_recall_tool", True) is False:
             return {"ok": False, "error": "主动回忆工具已在配置中关闭。", "hits": [], "impressions": []}
         max_k = max(1, min(int(self.config.get("recall_engine_max_k", 10) or 10), 50))
+        with_originals = raw_enabled(self.config, umo)
+        raw_options = {}
+        lookup_status = {}
+        if with_originals:
+            if not raw_recall.requester_allowed(self.recall, umo, sender_id):
+                return {"ok": False, "error": "当前无法核对可见记录。", "hits": [], "impressions": []}
+            revision = await self.store.arun(lambda: self.store.get_privacy_revision(umo))
+            raw_options = dict(include_raw=True, raw_persona_id=raw_persona_id, trigger_id=trigger_id,
+                               tool=True, lookup_status=lookup_status)
         hits = await self.recall.recall(
             umo, query, persona_id=persona_id, sender_id=sender_id, sender_name=sender_name,
-            top_k=max(1, min(int(top_k), max_k)), touch=False,
+            top_k=max(1, min(int(top_k), max_k)), touch=False, **raw_options,
         )
         from .recall import grounded_hits
         from .speaker_recall import is_group_umo
         if is_group_umo(umo):
-            hits = grounded_hits(hits, query, sender_id)
+            summaries = [h for h in hits if not raw_recall.is_raw(h)]
+            originals = [h for h in hits if raw_recall.is_raw(h)] if with_originals else []
+            hits = grounded_hits(summaries, query, sender_id) + originals
 
         def _collect_impressions() -> list[dict[str, Any]]:
             if self.config.get("learning_enabled") is False:
@@ -389,7 +404,13 @@ class MemoryCommandSuite:
                     seen.add(mid)
             return out
 
-        impressions = await self.store.arun(_collect_impressions)
+        impressions = [] if lookup_status.get("explicit") else await self.store.arun(_collect_impressions)
+        if with_originals:
+            persona = persona_id if raw_persona_id is None else raw_persona_id
+            if not await self.store.arun(lambda: raw_recall.revalidate(self.recall, umo, persona, sender_id, hits, revision)):
+                return {"ok": False, "error": "可见记录已变化，请重新查询。", "hits": [], "impressions": []}
+        if not hits and lookup_status.get("explicit"):
+            return {"ok": True, "count": 0, "hits": [], "impressions": [], "hint": raw_query.clarification(lookup_status)}
         return {"ok": True, "count": len(hits), "hits": [h.to_dict() for h in hits], "impressions": impressions}
 
     async def tool_store_memory(

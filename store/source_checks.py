@@ -151,6 +151,24 @@ def precheck(store, q, content):
         return row, rec
 
 
+def summary_fields(store, row, content, atom_type):
+    """Rebind graded evidence in the same transaction as an edit or a source review."""
+    changes = {}
+    if content is not None:
+        changes["content"] = content[:2000]
+    if atom_type is not None:
+        changes["atom_type"] = atom_type
+    edited = any(row[key] != value for key, value in changes.items())
+    revalidated = content is not None and row["status"] in ("needs_review", "dormant")
+    if (edited or revalidated) and '"evidence_level"' in row["metadata_json"]:
+        from ..services.memory_evidence import refresh_edit
+
+        record = store._row_to_memory({**row, **changes})
+        if refresh_edit(store, record):
+            changes["metadata_json"] = store.dumps_json(record.metadata)
+    return changes, edited or revalidated
+
+
 def revalidate(store, q, content, tokens, embedding):
     with store.transaction() as db:
         if not db.in_transaction:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 PLUGIN_ID = "dynamics_memory"
-PLUGIN_VERSION = "2.6.3"
+PLUGIN_VERSION = "2.7.0"
 API_PREFIX = "/api/dynamics/memory"
 SCHEMA_VERSION = 8
 
@@ -20,6 +20,8 @@ DEFAULT_CONFIG: dict[str, object] = {
     "extraction_min_turns": 4,
     "chronicle_style": "official",
     "enable_vectors": True,
+    "raw_memory_groups": "",
+    "lean_extraction_groups": "",
     "enable_rerank": True,
     "memory_vector_cache_max_mb": 64,
     "memory_rerank_fast_skip_enabled": True,
@@ -171,6 +173,21 @@ DEFAULT_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
+UNIFIED_EXTRACTION_SCHEMA = (
+    '{"memories":[{"atom_type":"episodic|factual|relational|preference|planned",'
+    '"content":"简洁事实","entities":["实体"],"importance":0.6,"confidence":0.8,'
+    '"evidence_ids":[1],"supersedes":[]}],'
+    '"traits":[{"category":"slang|typing_habit|preference|relationship|expression_style",'
+    '"member_id":"","trait_key":"键","value":{"text":"内容","guidance":""},'
+    '"reason":"依据","evidence_ids":[1]}],'
+    '"events":[{"kind":"activity|achievement|help|project|culture|turning_point|dispute|discipline",'
+    '"title":"标题","detail":"经过与结果","importance":1,"positive":true,"risk":false,'
+    '"corroborated":false,"participants":[{"uid":"u1","role":1}],"evidence_ids":[1]}],'
+    '"culture":[{"name":"词","kind":"slang|meme|nickname|scene","meaning":"含义",'
+    '"usage":"场景","aliases":[],"subjects":[],"risk":false,"origin":null,'
+    '"sources":[{"evidence_id":1,"quote":"逐字片段","support":"independent|repeat|reported|context"}]}]}'
+)
+
 UNIFIED_EXTRACTION_SYSTEM_PROMPT = (
     "每条个人记忆必须能从所列 evidence_ids 逐条核对。uid 是作者，name 只是当时的群名片，"
     "即便名片含有回复提示也不是消息正文。reply_to_uid、mentions 是发言对象，不能当成本句的作者。"
@@ -186,18 +203,7 @@ UNIFIED_EXTRACTION_SYSTEM_PROMPT = (
     "5. 群史与文化：仅收录有长期留存价值的大事或有特指含义的梗/黑话/外号/名场面；"
     "涉及冲突、处分、隐私或身份不明标 risk=true；不同成员独立确认标 corroborated=true。\n"
     "6. 只输出单行紧凑 JSON，格式：\n"
-    '{"memories":[{"atom_type":"episodic|factual|relational|preference|planned",'
-    '"content":"简洁事实","entities":["实体"],"importance":0.6,"confidence":0.8,'
-    '"evidence_ids":[1],"supersedes":[]}],'
-    '"traits":[{"category":"slang|typing_habit|preference|relationship|expression_style",'
-    '"member_id":"","trait_key":"键","value":{"text":"内容","guidance":""},'
-    '"reason":"依据","evidence_ids":[1]}],'
-    '"events":[{"kind":"activity|achievement|help|project|culture|turning_point|dispute|discipline",'
-    '"title":"标题","detail":"经过与结果","importance":1,"positive":true,"risk":false,'
-    '"corroborated":false,"participants":[{"uid":"u1","role":1}],"evidence_ids":[1]}],'
-    '"culture":[{"name":"词","kind":"slang|meme|nickname|scene","meaning":"含义",'
-    '"usage":"场景","aliases":[],"subjects":[],"risk":false,"origin":null,'
-    '"sources":[{"evidence_id":1,"quote":"逐字片段","support":"independent|repeat|reported|context"}]}]}'
+    + UNIFIED_EXTRACTION_SCHEMA
 )
 
 BIOGRAPHY_SYSTEM_PROMPT = (

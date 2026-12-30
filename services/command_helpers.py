@@ -233,3 +233,13 @@ async def resolve_event_persona(context: Any, event: Any, config: dict[str, Any]
             if isinstance(sel, dict):
                 pid = str(sel.get("name") or sel.get("persona_id") or "").strip()
     return normalize_persona_id(pid, config)
+
+
+async def recall_arguments(context, event, config):
+    from .memory_mode import raw_enabled, trigger_message_id
+
+    if not raw_enabled(config, event_umo(event)):
+        return {"persona_id": await resolve_event_persona(context, event, config)}
+    persona = await resolve_event_persona(context, event, {**config, "filtering_settings_use_persona_filtering": True})
+    return {"persona_id": persona if config.get("filtering_settings_use_persona_filtering", True) else "",
+            "raw_persona_id": persona, "trigger_id": trigger_message_id(event)}

@@ -16,22 +16,32 @@ from ..defaults import DEFAULT_CONFIG, UNIFIED_EXTRACTION_SYSTEM_PROMPT
 from ..models import EvidenceTurn, MemoryRecord, ReviewItem, compute_ttl
 from ..store import UnifiedMemoryStore
 from ..store.maintenance import maintain_memories
-from ..store.memory_conflicts import expired_plan, source_digest, transition
+from ..store.memory_conflicts import expired_plan, transition
 from .chronicle import ChronicleService
+from .extraction_batches import choose_batch, eligible_batch
 from .extraction_commit import (
     allowed_sources,
     commit_batch,
-    local_batch,
     local_profile,
     source_time,
     validate_local_payload,
 )
-from .extraction_policy import TAIL_NEIGHBOR_SECONDS, TAIL_SECONDS, BatchStats, local_limit, text_evidence
+from .extraction_lean import (
+    LEAN_SYSTEM,
+    compact_evidence,
+    existing_memories,
+    keep_memory,
+    needs_extraction,
+    reply_context,
+)
+from .extraction_policy import BatchStats, text_evidence
 from .learning import LearningService, PersonaRedlineError
 from .memory_attribution import attribution_mismatch, source_fields
+from .memory_evidence import assess, conflict_targets, corroborate
+from .memory_mode import lean_enabled, source_allowed
 from .memory_relation import proposals
 from .runtime_helpers import background_provider
-from .text_utils import build_fts_query, has_substantive_signal, index_text, parse_json_object
+from .text_utils import has_substantive_signal, index_text, parse_json_object
 
 logger = logging.getLogger("dynamics_memory.extraction")
 
@@ -121,12 +131,14 @@ class UnifiedExtractionService:
         batch_size: int | None = None,
         min_turns: int | None = None,
         tail_before: float | None = None,
+        priority: bool = False, priority_id: int = 0,
     ) -> dict[str, Any]:
         """Run a single unified extraction pass over unextracted evidence turns for one UMO."""
         async with self._get_umo_lock(umo):
             started = time.monotonic()
             result = await self._extract_pending_turns_unlocked(
-                umo, persona_id=persona_id, batch_size=batch_size, min_turns=min_turns, tail_before=tail_before
+                umo, batch_size=batch_size, min_turns=min_turns, tail_before=tail_before,
+                priority=priority, priority_id=priority_id,
             )
             self.batch_stats.note(result, time.monotonic() - started)
             return result
@@ -135,82 +147,53 @@ class UnifiedExtractionService:
         self,
         umo: str,
         *,
-        persona_id: str = "",
         batch_size: int | None = None,
         min_turns: int | None = None,
         tail_before: float | None = None,
+        priority: bool = False, priority_id: int = 0,
     ) -> dict[str, Any]:
         limit = max(1, int(batch_size or self.config["extraction_batch_size"]))
         threshold = max(1, int(min_turns if min_turns is not None else self.config["extraction_min_turns"]))
         llm_pid = background_provider(self.config)
         local = supports_local(llm_pid, "structured")
-        prefetch = max(limit, threshold, min(64, 2 * threshold) if local else 0)
-        turns = await self.store.arun(lambda: local_batch(self, umo, prefetch))
-        if tail_before is not None:
-            # A previously queued job cannot promote a newer first item after a
-            # withdrawal, competing extraction, or retry deferral.
-            if not local or not turns or turns[0].timestamp > tail_before:
-                return {"skipped": True, "reason": "tail_no_longer_due", "pending_turns": len(turns)}
-            neighbour_limit = tail_before + TAIL_SECONDS - TAIL_NEIGHBOR_SECONDS
-            turns = [t for t in turns if t.timestamp <= neighbour_limit]
-        if len(turns) < threshold:
-            return {"skipped": True, "reason": "below_min_turns", "pending_turns": len(turns)}
-        cap = local_limit(turns, threshold, limit) if local and tail_before is None else (7 if local else limit)
-        turns = turns[:min(limit, cap)]
-        for i, turn in enumerate(turns[1:], 1):
-            if (turn.persona_id != turns[0].persona_id
-                    or bool(turn.metadata.get("social_learning_disabled")) != bool(turns[0].metadata.get("social_learning_disabled"))
-                    or (local and turn.timestamp - turns[i-1].timestamp > 3600)):
-                turns = turns[:i]
-                break
-        while len(turns) > 1 and tuple(t.id for t in turns) in self._poison_counts:
-            turns = turns[:max(1, len(turns) // 2)]
+        lean = lean_enabled(self.config, umo)
+        turns, reason = await self.store.arun(lambda: choose_batch(
+            self, umo, limit, threshold, local=local, lean=lean, priority=priority,
+            priority_id=priority_id, tail_before=tail_before,
+        ))
+        if reason:
+            return {"skipped": True, "reason": reason, "pending_turns": len(turns)}
         turn_ids = [t.id for t in turns]
         batch_key = tuple(turn_ids)
         submitted = text_evidence(turns)
-        if not has_substantive_signal(submitted):
-            await self.store.arun(lambda: commit_batch(self.store, umo, turns, lambda: {}))
+        has_signal = needs_extraction(submitted) if lean else has_substantive_signal(submitted)
+        if not has_signal:
+            try:
+                await self.apply_extraction_payload(umo, turns[0].persona_id, turns, {}, acknowledge=True, lean=lean)
+            except Exception as exc:
+                return {"error": type(exc).__name__, "processed_turns": 0, "batch_size": len(turn_ids)}
             self._poison_counts.pop(batch_key, None)
             return {"skipped": True, "reason": "no_substantive_signal", "processed_turns": len(turn_ids)}
 
         effective_persona = turns[0].persona_id
         tok = str(self.config.get("tokenizer", "builtin"))
 
-        def _load_existing() -> list[dict[str, Any]]:
-            batch_q = build_fts_query(" ".join(t.text[:160] for t in submitted), tokenizer=tok, max_terms=16)
-            matched = (
-                [rec.to_dict() for rec, _ in self.store.search_memories_fts(umo, batch_q, persona_id=effective_persona, limit=6)]
-                if batch_q
-                else []
-            )
-            recent = self.store.list_memories(umo, persona_id=effective_persona, limit=6)["items"]
-            merged: list[dict[str, Any]] = []
-            seen_ids: set[int] = set()
-            for m in (*matched, *recent):
-                mid = int(m.get("id") or 0)
-                if mid and mid not in seen_ids and m.get("persona_id") == effective_persona:
-                    if self.allowed and not self.allowed(umo):
-                        sources = self.store.get_evidence_by_ids(umo, m["evidence_ids"])
-                        if not sources or not allowed_sources(self, sources):
-                            continue
-                    try:
-                        digest = source_digest(self.store, umo, effective_persona, m["evidence_ids"])
-                    except ValueError:
-                        continue
-                    seen_ids.add(mid)
-                    merged.append({**m, "evidence_hash": digest})
-            return merged[:10]
-
-        existing = await self.store.arun(_load_existing)
-        if not allowed_sources(self, turns):
+        existing, replies = await self.store.arun(lambda: existing_memories(self, submitted, tok, lean=lean))
+        if lean and not await self.store.arun(lambda: eligible_batch(self, submitted)):
+            return {"skipped": True, "reason": "sources_changed", "processed_turns": 0}
+        if not allowed_sources(self, turns) or (lean and not lean_enabled(self.config, umo)):
             return {"skipped": True, "reason": "scope_changed", "processed_turns": 0}
-        prompt = self._build_batch_prompt(submitted, existing)
+        # Local structured providers cache the original system prefix and expect the full evidence layout.
+        compact = lean and not local
+        prompt = self._build_batch_prompt(submitted, existing, compact=compact, replies=replies)
 
         prompt_suffix, options = local_profile(local)
         learn = self.config.get("learning_enabled", True) and not any(
             t.metadata.get("social_learning_disabled") for t in turns
         )
-        system = UNIFIED_EXTRACTION_SYSTEM_PROMPT + prompt_suffix
+        system = LEAN_SYSTEM if compact else UNIFIED_EXTRACTION_SYSTEM_PROMPT + prompt_suffix
+        if replies and compact:
+            system += "\nreply_context 是被回复的旧原话，仅辅助理解当前约定，不能当作当前发言人的自述或新证据。"
         if not learn:
             system += '\n群间学习已关闭。只分析记忆、群史事件和文化，不分析社交学习特征，固定返回 "traits":[]。'
         try:
@@ -255,7 +238,7 @@ class UnifiedExtractionService:
 
         try:
             summary = await self.apply_extraction_payload(umo, effective_persona, turns, extracted, acknowledge=True,
-                                                          offered={m["id"]: m for m in existing})
+                                                          offered={m["id"]: m for m in existing}, replies=replies, lean=lean)
         except Exception as exc:
             self.last_error, self.last_error_at = type(exc).__name__, time.time()
             logger.warning("Memory extraction rolled back (%s), evidence remains pending", type(exc).__name__)
@@ -266,10 +249,14 @@ class UnifiedExtractionService:
         summary["processed_turns"] = len(turn_ids)
         return summary
 
-    def _build_batch_prompt(self, turns: list[EvidenceTurn], existing_memories: list[dict[str, Any]]) -> str:
+    def _build_batch_prompt(
+        self, turns: list[EvidenceTurn], existing_memories: list[dict[str, Any]], *, compact: bool = False,
+        replies: dict[int, EvidenceTurn] | None = None,
+    ) -> str:
         payload = {
             "existing_memories": [
-                {"id": m["id"], "atom_type": m["atom_type"], "content": str(m["content"])[:200]}
+                {"id": m["id"], "atom_type": m["atom_type"], "content": str(m["content"])[:200],
+                 **({"level": m["level"]} if compact and m.get("level") else {})}
                 for m in existing_memories[:10]
             ],
             "evidence": [
@@ -285,6 +272,15 @@ class UnifiedExtractionService:
                 for t in turns
             ],
         }
+        if compact:
+            compact_evidence(payload["evidence"])
+        if replies:
+            for row in payload["evidence"]:
+                parent = replies.get(row["id"])
+                if parent:
+                    # Never send the old evidence id as a new citation or trust quoted text from metadata.
+                    row["reply_context"] = {"uid": parent.sender_id, "ts": round(parent.timestamp, 1),
+                                            "text": parent.text[:160]}
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     async def apply_extraction_payload(
@@ -294,6 +290,7 @@ class UnifiedExtractionService:
         turns: list[EvidenceTurn],
         extracted: dict[str, Any],
         *, acknowledge: bool = False, offered: dict[int, dict[str, Any]] | None = None,
+        replies: dict[int, EvidenceTurn] | None = None, lean: bool = False,
     ) -> dict[str, Any]:
         """Persist validated memories, learning trait proposals, chronicle events, and culture items."""
         if any(t.umo != umo or t.persona_id != persona_id or t.hidden for t in turns):
@@ -305,6 +302,19 @@ class UnifiedExtractionService:
             if isinstance(raw_mem_list, list)
             else []
         )
+        evidence = text_evidence(turns) if acknowledge else turns
+        candidate_count = len(raw_memories)
+        if lean and raw_memories:
+            if not await self.store.arun(lambda: eligible_batch(self, evidence)):
+                raise ValueError("Source eligibility changed before embedding")
+            sources = {t.id: t for t in evidence}
+            valid_ids = set(sources)
+            retained = []
+            for item in raw_memories:
+                ids = _valid_evidence_ids(item.get("evidence_ids"), valid_ids)
+                if keep_memory(item, [sources[i] for i in ids], replies or {}):
+                    retained.append(item)
+            raw_memories = retained
         embeddings: list[list[float] | None] = [None] * len(raw_memories)
         if raw_memories and self.config.get("enable_vectors", True):
             embed_pid = str(self.config.get("embedding_provider_id", "")).strip()
@@ -328,13 +338,17 @@ class UnifiedExtractionService:
 
         # Recheck and acknowledge the whole original batch atomically. Only model-visible
         # rows may substantiate a memory, event, or learning proposal.
-        evidence = text_evidence(turns) if acknowledge else turns
-
         def persist():
             def write():
-                if not allowed_sources(self, turns):
+                if not allowed_sources(self, turns) or (lean and not lean_enabled(self.config, umo)):
                     raise ValueError("Memory scope changed during extraction")
-                return self._persist(umo, persona_id, evidence, extracted, raw_memories, embeddings, offered)
+                if replies and replies != reply_context(self, evidence):
+                    raise ValueError("Reply context changed during extraction")
+                if lean and extracted and evidence and not eligible_batch(self, evidence):
+                    raise ValueError("Evidence changed before commit")
+                result = self._persist(umo, persona_id, evidence, extracted, raw_memories, embeddings, offered, replies, lean)
+                result["items_skipped"] += candidate_count - len(raw_memories)
+                return result
             if acknowledge:
                 return commit_batch(self.store, umo, turns, write)
             with self.store.transaction() as conn:
@@ -343,7 +357,10 @@ class UnifiedExtractionService:
                 return write()
         return await self.store.arun(persist)
 
-    def _persist(self, umo, persona_id, turns, extracted, raw_memories, embeddings, offered):
+    def _persist(self, umo, persona_id, turns, extracted, raw_memories, embeddings, offered, replies, lean):
+        def allowed(turn):
+            return source_allowed(self.handle.hub, self.config, turn, store=self.store)
+
         valid_ids = {t.id for t in turns}
         tokenizer = str(self.config.get("tokenizer", "builtin"))
         stats = {
@@ -374,7 +391,8 @@ class UnifiedExtractionService:
                 confidence = _safe_float(item.get("confidence"), 0.7)
                 ttl_days, decay_type = compute_ttl(atom_type, importance)
                 content = str(item["content"]).strip()[:1000]
-                if attribution_mismatch(content, [sources[i] for i in eids], turns):
+                cited = [sources[i] for i in eids]
+                if attribution_mismatch(content, cited, turns):
                     stats["items_skipped"] += 1
                     continue
                 raw_entities = item.get("entities")
@@ -383,7 +401,7 @@ class UnifiedExtractionService:
                     if isinstance(raw_entities, list)
                     else []
                 )
-                anchor, metadata = source_time([sources[i] for i in eids], atom_type, content)
+                anchor, metadata = source_time(cited, atom_type, content)
                 record = MemoryRecord(
                     umo=umo,
                     persona_id=persona_id,
@@ -402,9 +420,22 @@ class UnifiedExtractionService:
                 logger.debug("Skipped malformed memory candidate: %s", exc)
                 stats["items_skipped"] += 1
                 continue
-            pending = [] if expired_plan(record) else proposals(self.store, record, item.get("supersedes"), offered, stats)
+            targets = item.get("supersedes")
+            if lean:
+                targets = conflict_targets(self.store, record, cited, offered, targets, allowed=allowed)
+            pending = [] if expired_plan(record) else proposals(self.store, record, targets, offered, stats)
+            if replies:
+                # Old quotes are dependencies for privacy, not new authors, dates or supersession claims.
+                parents = {str(eid): replies[eid].id for eid in eids if eid in replies}
+                if parents:
+                    record.metadata["reply_context"] = parents
+                    record.evidence_ids = list(dict.fromkeys([*eids, *parents.values()]))
+            if lean and not assess(self.store, record, cited, offered, conflicts=pending, allowed=allowed):
+                stats["items_skipped"] += 1
+                continue
             saved = self.store.add_memory(record, indexed_tokens=index_text(content, tokenizer=tokenizer), embedding=embeddings[idx])
-            saved_memories.append(saved)
+            if not lean or saved.metadata["evidence_level"] == "confirmed":
+                saved_memories.append(saved)
             stats["memories_added"] += 1
             for old, relation in pending:
                 self.store.enqueue_review(ReviewItem(
@@ -416,6 +447,9 @@ class UnifiedExtractionService:
                     reason="本人明确更正或取消，待人工确认" if relation != "possible_conflict" else "同一成员的描述可能冲突，需核对时间和原话",
                 ))
                 stats["conflicts_queued"] += 1
+
+        if lean and offered:
+            corroborate(self.store, turns, offered, raw_memories, allowed)
 
         # 2. Social & Expression Learning Traits (strictly redline-checked -> review_queue)
         raw_traits = extracted.get("traits") if self.config.get("learning_enabled", True) else []

@@ -15,13 +15,16 @@ from ..defaults import DEFAULT_CONFIG
 from ..models import MemoryRecord, RecallHit
 from ..store import UnifiedMemoryStore
 from ..store.memory_conflicts import candidate_conflicts
-from . import recall_rerank
+from . import raw_recall, recall_rerank
+from .evidence_recall import grade_label, graded_hits
+from .memory_mode import raw_enabled
 from .recall_utils import (
     _CJK_CHAR_RE,
     direct_self_match,
     explicit_preference_owner,
     fuse_scores,
     normalize_bm25_scores,
+    pick_supporting_evidence,
     self_lookup_topic,
 )
 from .recall_utils import (
@@ -78,13 +81,23 @@ def grounded_hits(hits: list[RecallHit], query: str, sender_id: str) -> list[Rec
         # Never attribute a combined narrative to just one participant.
         mixed = len({e.get("sender_id") for e in hit.evidence}) > 1
         content = hit.content
-        if mixed or personal:
+        if mixed or personal or hit.metadata.get("evidence_level") == "impression":
             best = HybridRecallService._pick_supporting_evidence(evidence, body=hit.content, query=query)
             content = str(best["text"])
             evidence = [best]
         selected.append(replace(hit, content=content, evidence=evidence,
                                 evidence_ids=[e["id"] for e in evidence if e.get("id")]))
     return sorted(selected, key=lambda h: h.metadata.get("source") != "quoted_self_correction")
+
+
+def group_hits(hits: list[RecallHit], query: str, sender_id: str) -> list[RecallHit]:
+    """Reserve one of the three group slots for a high-confidence original."""
+    originals = [h for h in hits if raw_recall.is_raw(h)]
+    if originals and originals[0].metadata["direct_lookup"]:
+        return originals[:3]
+    eligible = [h for h in hits if not raw_recall.is_raw(h) and passes_group_threshold(h, query, sender_id)]
+    summaries = grounded_hits(eligible, query, sender_id)
+    return summaries[:2] + originals[:1] if originals else summaries[:3]
 
 
 class HybridRecallService:
@@ -237,24 +250,29 @@ class HybridRecallService:
         self, umo: str | Sequence[str], query: str, *, persona_id: str = "", limit: int = 24, request_umo: str = "",
     ) -> list[tuple[MemoryRecord, float]]:
         self.vector_cache.configure(max_mb=self.config.get("memory_vector_cache_max_mb", 64))
-        provider_id = str(self.config.get("embedding_provider_id", "")).strip()
-        try:
-            vectors = await self.handle.llm.embed([query], provider_id=provider_id,
-                                                  umo=request_umo or (umo if isinstance(umo, str) else ""))
-            self._embed_warned = False
-        except Exception as exc:
-            if not self._embed_warned:
-                self._embed_warned = True
-                logger.warning("Vector recall unavailable (provider_id=%r): %s; falling back to BM25-only.", provider_id, exc)
+        query_vec = await self._query_embedding(query, request_umo or (umo if isinstance(umo, str) else ""))
+        if not query_vec:
             return []
-        if not vectors or not vectors[0]:
-            return []
-        query_vec = vectors[0]
+        captured = raw_recall.query_vector.get()
+        if captured is not None:
+            captured.append(query_vec)
         raw_min_sim = self.config.get("recall_engine_min_similarity_for_retrieval", 0.05)
         min_sim = 0.05 if raw_min_sim is None or raw_min_sim == "" else float(raw_min_sim)
         return await self.store.arun(
             lambda: self.vector_cache.search(self.store, umo, query_vec, persona_id=persona_id, limit=limit, min_sim=min_sim)
         )
+
+    async def _query_embedding(self, query: str, umo: str) -> list[float]:
+        provider_id = str(self.config.get("embedding_provider_id", "")).strip()
+        try:
+            vectors = await self.handle.llm.embed([query], provider_id=provider_id, umo=umo)
+            self._embed_warned = False
+            return vectors[0] if vectors and vectors[0] else []
+        except Exception as exc:
+            if not self._embed_warned:
+                self._embed_warned = True
+                logger.warning("Vector recall unavailable (provider_id=%r): %s; falling back to BM25-only.", provider_id, exc)
+            return []
 
     async def builtin_rerank(
         self, query: str, hits: list[RecallHit], *, top_k: int | None = None,
@@ -268,7 +286,8 @@ class HybridRecallService:
         vector_weight: float | None = None, agreement_bonus: float | None = None,
         temporal_weight: float | None = None, decay_half_life_days: float | None = None,
         use_vector: bool | None = None, use_rerank: bool | None = None, fast_skip: bool | None = None,
-        rerank_status: dict | None = None,
+        rerank_status: dict | None = None, include_raw: bool = False, raw_persona_id: str | None = None,
+        trigger_id: str = "", tool: bool = False, lookup_status: dict | None = None,
     ) -> list[RecallHit]:
         """Run full slot-mediated hybrid recall: `memory.retriever` -> `memory.reranker` (with speaker augmentation)."""
         limit = max(1, int(top_k or self.config["recall_top_k"]))
@@ -289,7 +308,28 @@ class HybridRecallService:
 
         scopes = resolve_recall_umos(umo, persona_id=persona_id, config=self.config)
         start_revision = await self.store.arun(lambda: self.store.get_privacy_revision(scopes))
-        raw_hits = await self.handle.slots.invoke("memory.retriever", umo, query, **ret_kwargs)
+        original_request = None
+        captured = None
+        if include_raw and is_group_umo(umo) and raw_enabled(self.config, umo):
+            if not raw_recall.requester_allowed(self, umo, sender_id):
+                return []
+            actual_persona = persona_id if raw_persona_id is None else raw_persona_id
+            original_request = await self.store.arun(
+                lambda: raw_recall.lookup(self.store, umo, actual_persona, query, sender_id, tool=tool, status=lookup_status)
+            )
+            if not original_request:
+                return []
+            if original_request.explicit:
+                if rerank_status is not None:
+                    rerank_status.update(executed=False, reason="direct_evidence")
+                return await raw_recall.direct(self, umo, actual_persona, original_request, sender_id, query,
+                                               trigger_id, limit, start_revision, use_vector)
+            captured = []
+        token = raw_recall.query_vector.set(captured)
+        try:
+            raw_hits = await self.handle.slots.invoke("memory.retriever", umo, query, **ret_kwargs)
+        finally:
+            raw_recall.query_vector.reset(token)
         hits = [h if isinstance(h, RecallHit) else RecallHit(**h) for h in (raw_hits or [])]
         rerank_query = query
         focus_terms: list[str] = []
@@ -348,6 +388,10 @@ class HybridRecallService:
             if focus_terms:
                 hits = apply_protagonist_weighting(hits, focus_terms, strength=1.0)
 
+        if hits and original_request:
+            hits = await self.store.arun(lambda: raw_recall.visible_hits(
+                self, umo, actual_persona, hits, trigger_id=trigger_id, sender=sender_id,
+            ))
         if hits and start_revision != await self.store.arun(lambda: self.store.get_privacy_revision(scopes)):
             if rerank_status is not None:
                 rerank_status.update(executed=False, reason="sources_changed")
@@ -387,6 +431,15 @@ class HybridRecallService:
                 # Preserve the speaker's verbatim match before near-duplicate suppression.
                 hits.sort(key=lambda h: not direct_self_match(h, query, sender_id))
         hits = self._assemble_final_hits(hits, query=query, limit=limit)
+        if original_request:
+            summaries = grounded_hits(hits, query, sender_id) if tool else group_hits(hits, query, sender_id)
+            originals = await raw_recall.originals(
+                self, umo, actual_persona, original_request, sender_id, query, trigger_id,
+                captured[0] if captured else None, summaries, limit if tool else 1,
+                start_revision,
+            )
+            if originals:
+                hits = [*hits[:limit - len(originals)], *originals]
         if hits and start_revision != await self.store.arun(lambda: self.store.get_privacy_revision(scopes)):
             return []
         if touch and hits:
@@ -412,6 +465,8 @@ class HybridRecallService:
         all_eids = [eid for h in hits for eid in h.evidence_ids]
 
         def _fetch_ev_and_conflicts():
+            if records is not None:
+                hits[:] = graded_hits(self, hits, records)
             return (self.store.get_evidence_by_ids(umos, all_eids),
                     candidate_conflicts(self.store, umos, hits, records, persona_id))
 
@@ -473,6 +528,7 @@ class HybridRecallService:
     def format_context_block(
         self, hits: list[RecallHit], *, query: str = "", focus_terms: Sequence[str] = (),
         max_chars: int = 5400, now: float | None = None, header: str = "", rendered_ids: list[int] | None = None,
+        rendered_evidence_ids: list[int] | None = None,
     ) -> str:
         """Render recalled memories with time labels, evidence grading & attribution, conflict warnings."""
         if not hits:
@@ -486,6 +542,14 @@ class HybridRecallService:
                 lines.append(header_line)
                 used += len(header_line) + 1
         for h in hits:
+            if raw_recall.is_raw(h):
+                line = raw_recall.format_line(h)
+                if used + len(line) <= budget:
+                    lines.append(line)
+                    used += len(line) + 1
+                    if rendered_evidence_ids is not None:
+                        rendered_evidence_ids.extend(h.evidence_ids)
+                continue
             t_label = format_memory_time_tag(h.created_at, now=now)
             t_tag = f" {t_label}" if t_label else ""
             body = (
@@ -514,7 +578,9 @@ class HybridRecallService:
                 body = f"{body} [摘要·无原文]"
             ev_tag = f" [ev:{','.join(str(i) for i in h.evidence_ids[:3])}]" if h.evidence_ids else ""
             warn = " [存在待审冲突·不确定]" if h.conflicts else ""
-            line = f"- ({h.atom_type}){t_tag} {body}{ev_quote}{ev_tag}{warn}"
+            if h.metadata.get("evidence_level") == "impression" and ev_quote:
+                body = ""
+            line = f"- ({h.atom_type}){grade_label(h)}{t_tag} {body}{ev_quote}{ev_tag}{warn}"
             if used + len(line) > budget:
                 if not lines:
                     lines.append(line[: max(1, budget - 1)].rstrip() + "…")
@@ -525,20 +591,4 @@ class HybridRecallService:
             used += len(line) + 1
         return "\n".join(lines)
 
-    @staticmethod
-    def _pick_supporting_evidence(
-        evidence: list[dict[str, Any]], *, body: str, query: str = "",
-    ) -> dict[str, Any]:
-        """Pick the evidence quote that best supports the memory body (token overlap), not merely the first."""
-        if len(evidence) == 1:
-            return evidence[0]
-        ref_text = f"{body} {query}".strip()
-        ref_tokens = {t for t in tokenize(ref_text, remove_stopwords=True) if len(t) >= 2}
-        best: dict[str, Any] | None = None
-        best_score = -1
-        for ev in evidence:
-            ev_tokens = {t for t in tokenize(str(ev.get("text") or ""), remove_stopwords=True) if len(t) >= 2}
-            score = len(ref_tokens & ev_tokens)
-            if score > best_score:
-                best, best_score = ev, score
-        return best if best is not None else evidence[0]
+    _pick_supporting_evidence = staticmethod(pick_supporting_evidence)

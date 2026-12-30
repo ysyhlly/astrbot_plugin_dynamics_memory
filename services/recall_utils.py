@@ -5,11 +5,27 @@ from __future__ import annotations
 import logging
 import re
 import time
+from typing import Any
 
 from ..models import DecayType, MemoryRecord, RecallHit, compute_decay_score
+from .text_utils import tokenize
 
 logger = logging.getLogger("dynamics_memory.recall")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+def pick_supporting_evidence(
+    evidence: list[dict[str, Any]], *, body: str, query: str = "",
+) -> dict[str, Any]:
+    """Pick the evidence quote with the strongest token overlap with the memory and question."""
+    if len(evidence) == 1:
+        return evidence[0]
+    ref_tokens = {t for t in tokenize(f"{body} {query}") if len(t) >= 2}
+
+    def score(ev):
+        return len(ref_tokens.intersection(tokenize(str(ev.get("text") or ""))))
+
+    return max(evidence, key=score)
+
 
 def estimate_tokens(text: str) -> int:
     """Fast bilingual token estimate (~0.7 tok/CJK char, ~0.25 tok/other char)."""

@@ -27,6 +27,7 @@ from .services import (
     index_text,
 )
 from .services.feedback_health import review_data
+from .services.memory_mode import raw_enabled
 from .services.scoped_opinions import check_sources_before_approval
 from .store import ChronicleStore, UnifiedMemoryStore, culture_reviews, review_board
 
@@ -123,6 +124,7 @@ def register_memory_api(
     feedback_distill: Any = None,
     feedback_export: Any = None,
     growth_access: Any = None,
+    raw_index: Any = None,
 ) -> None:
     """Register the official 'memory' SPA tab and all `/api/dynamics/memory/*` routes."""
     _base_cfg = dict(base_config) if isinstance(base_config, dict) else dict(recall.config)
@@ -182,7 +184,10 @@ def register_memory_api(
                 "last_extraction_error_at": extraction.last_error_at,
             }
 
-        return await store.arun(_query)
+        stats = await store.arun(_query)
+        if raw_index is not None and umo and _as_bool(q.get("include_raw_index")):
+            stats["raw_index"] = await raw_index.status(umo)
+        return stats
 
     async def list_evidence(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = _args(params, **kwargs)
@@ -365,6 +370,9 @@ def register_memory_api(
         use_vector = _as_bool(raw_use_vec, True) if raw_use_vec is not None else None
         use_rerank = _as_bool(raw_use_rerank, True) if raw_use_rerank is not None else None
         rerank_status = {"executed": False, "reason": "no_scope"}
+        raw_options = {}
+        if q.get("umo") and q.get("sender_id") and raw_enabled(recall.config, umo):
+            raw_options = dict(include_raw=True, raw_persona_id=str(q.get("persona_id") or "").strip())
         hits = (
             await recall.recall(
                 umo,
@@ -380,7 +388,7 @@ def register_memory_api(
                 temporal_weight=temp_w,
                 decay_half_life_days=half_life,
                 use_vector=use_vector,
-                use_rerank=use_rerank, rerank_status=rerank_status,
+                use_rerank=use_rerank, rerank_status=rerank_status, **raw_options,
             )
             if umo
             else []

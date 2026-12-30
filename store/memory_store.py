@@ -13,7 +13,7 @@ from chat_dynamics.sdk import SQLiteStore
 
 from ..defaults import SCHEMA_VERSION
 from ..models import EvidenceTurn, LearningTrait, MemoryRecord, ReviewItem, compute_ttl
-from . import privacy_state, source_checks, trait_sources
+from . import privacy_state, raw_sources, source_checks, trait_sources
 from .feedback_store import FeedbackStore
 from .maintenance import sync_memory_index
 from .memory_conflicts import snapshot_review
@@ -325,12 +325,10 @@ class UnifiedMemoryStore(SQLiteStore):
                 raise ValueError("来源已变化，请先核验来源，或使用遗忘操作。")
             sets: list[str] = ["last_accessed_at = ?"]
             params: list[Any] = [time.time()]
-            if content is not None:
-                sets.append("content = ?")
-                params.append(content[:2000])
-            if atom_type is not None:
-                sets.append("atom_type = ?")
-                params.append(atom_type)
+            changes, edited = source_checks.summary_fields(self, row, content, atom_type)
+            for column, value in changes.items():
+                sets.append(f"{column} = ?")
+                params.append(value)
             if entities is not None:
                 sets.append("entities_json = ?")
                 params.append(self.dumps_json(entities[:20]))
@@ -352,7 +350,7 @@ class UnifiedMemoryStore(SQLiteStore):
             params.append(int(memory_id))
             conn.execute(f"UPDATE memories SET {', '.join(sets)} WHERE id = ?", params)
             sync_memory_index(self, conn, row, status, content, indexed_tokens)
-            if (status is not None and status != row["status"]) or (content is not None and content != row["content"]):
+            if edited or (status is not None and status != row["status"]):
                 privacy_state.bump_revision(conn, row["umo"])
             updated = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
         self._vector_version += 1
@@ -361,6 +359,7 @@ class UnifiedMemoryStore(SQLiteStore):
     def delete_memory(self, memory_id: int) -> bool:
         with self.transaction() as conn:
             conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (int(memory_id),))
+            raw_sources.suppress_deleted(conn, int(memory_id))
             row = conn.execute("SELECT umo FROM memories WHERE id=?", (int(memory_id),)).fetchone()
             deleted = bool(conn.execute("DELETE FROM memories WHERE id=?", (int(memory_id),)).rowcount)
             if deleted:
@@ -502,6 +501,8 @@ class UnifiedMemoryStore(SQLiteStore):
                 ),
             )
             item.id = int(cur.lastrowid or 0)
+            if item.kind == "memory_conflict" and item.status == "pending":
+                privacy_state.bump_revision(conn, item.umo)
         return item
 
     def get_review(self, review_id: int) -> ReviewItem | None:

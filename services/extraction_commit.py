@@ -6,7 +6,9 @@ import time
 
 from chat_dynamics.sdk.followup import matches_topic
 
+from ..store.raw_sources import visible_sql
 from .cue_context import event_window
+from .memory_mode import source_allowed
 
 
 def source_time(turns, atom_type, content):
@@ -89,23 +91,26 @@ def allowed_sources(service, turns):
     return True
 
 
-def local_batch(service, umo, limit):
+def local_batch(service, umo, limit, *, lean=False):
     now = time.monotonic()
     for eid, until in service._deferred_until.copy().items():
         if until <= now:
             service._deferred_until.pop(eid, None)
     deferred = set(service._deferred_until)
-    if service.allowed and (service.config.get("access_control_whitelist_enabled")
-                            or service.config.get("access_control_disabled_ids")):
+    if lean or (service.allowed and (service.config.get("access_control_whitelist_enabled")
+                                     or service.config.get("access_control_disabled_ids"))):
         # Formerly authorized rows stay pending. They cannot crowd eligible authors out of this page.
         selected = []
         cursor = None
+        where, args = visible_sql(umo) if lean else ("e.umo=? AND e.hidden=0", [umo])
         while len(selected) < limit:
             after = "AND (timestamp,id)>(?,?)" if cursor else ""
-            rows = service.store.fetchall(f"""SELECT * FROM evidence WHERE umo=? AND extracted=0 AND hidden=0
-                    {after} ORDER BY timestamp,id LIMIT 128""", (umo, *(cursor or ())))
+            rows = service.store.fetchall(f"""SELECT e.* FROM evidence e WHERE {where} AND e.extracted=0
+                    {after} ORDER BY timestamp,id LIMIT 128""", (*args, *(cursor or ())))
             for row in rows:
                 turn = service.store._row_to_evidence(row)
+                if lean and not source_allowed(service.handle.hub, service.config, turn, store=service.store):
+                    continue
                 if turn.id not in deferred and allowed_sources(service, [turn]):
                     selected.append(turn)
                     if len(selected) == limit:

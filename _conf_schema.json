@@ -31,6 +31,18 @@
     "default": "official",
     "options": ["official", "gossip", "classical"]
   },
+  "raw_memory_groups": {
+    "description": "全量原文回忆群组",
+    "hint": "群号或完整会话 ID，多个用逗号分隔，* 表示所有允许的群。留空关闭。使用已配置的嵌入模型分批处理有效的历史和新增原文。",
+    "type": "string",
+    "default": ""
+  },
+  "lean_extraction_groups": {
+    "description": "精简记忆抽取群组",
+    "hint": "先启用原文回忆并验证，再填写群号或完整会话 ID，多个用逗号分隔，* 表示全部已启用群。留空恢复常规抽取。",
+    "type": "string",
+    "default": ""
+  },
   "enable_vectors": {
     "description": "启用向量语义召回",
     "hint": "开启后将结合向量相似度与 BM25 融合召回（需核心插件绑定向量模型）。",
